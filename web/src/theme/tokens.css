@@ -1,0 +1,22 @@
+:root {
+  --gc-bg-app: #080c12;
+  --gc-bg-panel: rgba(14, 22, 34, 0.82);
+  --gc-bg-panel-solid: #0e1622;
+  --gc-border-subtle: rgba(72, 104, 140, 0.35);
+  --gc-text: #e8ecf1;
+  --gc-text-muted: #94a3b8;
+  --gc-accent: #3d8bfd;
+  --gc-accent-incoming: #2dd4bf;
+  --gc-accent-outgoing: #fbbf24;
+  --gc-accent-selection: #f8fafc;
+  --gc-fiber-pos: #67e8f9;
+  --gc-fiber-neg: #c4b5fd;
+  --gc-radius-md: 10px;
+  --gc-radius-sm: 6px;
+  --gc-space-xs: 0.35rem;
+  --gc-space-sm: 0.65rem;
+  --gc-space-md: 1rem;
+  --gc-glass-blur: 12px;
+  --gc-scene-bg: #03070e;
+  --gc-font-mono: ui-monospace, "Cascadia Code", monospace;
+}

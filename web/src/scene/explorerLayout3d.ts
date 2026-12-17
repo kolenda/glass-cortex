@@ -1,0 +1,409 @@
+import { Vector3 } from "three";
+import { getRenderSettings } from "../render/renderSettingsStore.ts";
+import { panelCornerPoints, panelOrigin } from "./layoutRuntime.ts";
+import type { ExplorerLod } from "./explorerLayout.ts";
+import type { ModelGraph, ModelEdge, ModelNode } from "../inspection/modelGraph.ts";
+import { nodesForLod, nodeById } from "../inspection/modelGraph.ts";
+import type { ExplorerDetailPath } from "./explorerNavTypes.ts";
+import type { OperationTrace } from "../inspection/operationTrace.ts";
+import { detailFocusAabb } from "./detailLayout.ts";
+
+function detailStageFromOwner(ownerId: string): number {
+  const m = /^block\/\d+\/(\d+)$/.exec(ownerId);
+  if (m) return Number(m[1]);
+  if (ownerId === "embedding/table") return 0;
+  if (ownerId.startsWith("output/")) return 19;
+  return 10;
+}
+
+export type ExplorerNav = {
+  lod: ExplorerLod;
+  expandedLayer: number | null;
+  detail?: ExplorerDetailPath | null;
+  operationTrace?: OperationTrace | null;
+};
+
+export type LayoutPickNode = {
+  id: string;
+  world: [number, number, number];
+  pickable: boolean;
+};
+
+export type ExplorerLayout = {
+  revision: number;
+  spacingX: number;
+  expandHalf: number;
+  picks: LayoutPickNode[];
+  routes: { from: string; to: string; role: ModelEdge["role"]; points: [number, number, number][] }[];
+  sceneBounds: { min: Vector3; max: Vector3 };
+  focusCenter: Vector3;
+  panelLayers: number[];
+  detailAnchor: [number, number, number] | null;
+  detailOwnerHidden: string | null;
+};
+
+let revisionCounter = 0;
+
+export const LOD0_CHAIN = [
+  "input",
+  "embedding",
+  "block/0",
+  "block/1",
+  "block/2",
+  "block/3",
+  "block/4",
+  "output",
+] as const;
+
+/** World half-extents of the solid that represents a pick. */
+export const SOLID_HALF = {
+  lod0: [0.4, 0.54, 0.28] as [number, number, number],
+  lod1: [0.24, 0.18, 0.14] as [number, number, number],
+  lod2: [0.22, 0.16, 0.13] as [number, number, number],
+};
+
+/** LOD2 schematic: columns along X, rows along Y. Residual sits on row 0. */
+const COL_STEP = 0.68;
+const ROW_STEP = 0.66;
+const STAGE_SLOT: Record<number, { col: number; row: number }> = {
+  0: { col: 0, row: 0 },
+  1: { col: 1.15, row: 0 },
+  2: { col: 2.45, row: 2.2 },
+  3: { col: 2.45, row: 1.05 },
+  4: { col: 2.45, row: 3.35 },
+  5: { col: 3.85, row: 2.2 },
+  6: { col: 3.85, row: 1.05 },
+  7: { col: 5.4, row: 1.65 },
+  8: { col: 6.7, row: 1.65 },
+  9: { col: 8.05, row: 2.35 },
+  10: { col: 9.3, row: 1.1 },
+  11: { col: 10.6, row: 0 },
+  12: { col: 11.85, row: 0 },
+  13: { col: 13.05, row: -1.25 },
+  14: { col: 13.7, row: -2.35 },
+  15: { col: 14.85, row: -1.8 },
+  16: { col: 16.05, row: -1.25 },
+  17: { col: 17.3, row: 0 },
+};
+
+const STAGE_COLS = Object.values(STAGE_SLOT).map((s) => s.col);
+const STAGE_COL_MID = (Math.min(...STAGE_COLS) + Math.max(...STAGE_COLS)) / 2;
+
+function structureHalfWidth(): number {
+  return ((Math.max(...STAGE_COLS) - Math.min(...STAGE_COLS)) * COL_STEP) / 2 + SOLID_HALF.lod2[0] + 0.5;
+}
+
+function expandHalfWidth(spacingX: number, nav: ExplorerNav): number {
+  if (!(nav.lod >= 2 && nav.expandedLayer !== null)) return 0;
+  return Math.max(spacingX * 1.35, structureHalfWidth() - spacingX);
+}
+
+export function shiftedPanelX(layer: number, spacingX: number, nav: ExplorerNav): number {
+  const base = (layer - 2) * spacingX;
+  const half = expandHalfWidth(spacingX, nav);
+  if (half === 0 || nav.expandedLayer === null) return base;
+  if (layer < nav.expandedLayer) return base - half;
+  if (layer > nav.expandedLayer) return base + half;
+  return base;
+}
+
+function lod0World(id: string, spacingX: number): Vector3 {
+  const gap = Math.max(1.55, spacingX * 0.72, SOLID_HALF.lod0[0] * 2 + 0.7);
+  switch (id) {
+    case "input":
+      return new Vector3(panelOrigin(0).x - gap * 2, 0, 0);
+    case "embedding":
+      return new Vector3(panelOrigin(0).x - gap, 0, 0);
+    case "output":
+      return new Vector3(panelOrigin(4).x + gap, 0, 0);
+    default: {
+      const m = /^block\/(\d)$/.exec(id);
+      if (m) return panelOrigin(Number(m[1])).clone();
+      return new Vector3(0, 0, 0);
+    }
+  }
+}
+
+export function stageWorld(stage: number, cx: number): Vector3 {
+  const slot = STAGE_SLOT[stage] ?? { col: stage * 0.7, row: 0 };
+  return new Vector3(cx + (slot.col - STAGE_COL_MID) * COL_STEP, slot.row * ROW_STEP, 0);
+}
+
+export function aabbCorners(min: Vector3, max: Vector3): Vector3[] {
+  const corners: Vector3[] = [];
+  for (const x of [min.x, max.x]) {
+    for (const y of [min.y, max.y]) {
+      for (const z of [min.z, max.z]) corners.push(new Vector3(x, y, z));
+    }
+  }
+  return corners;
+}
+
+/** Panel corners in world space, shifted when a block is expanded. Skips the replaced parent. */
+export function explorerPanelCorners(nav: ExplorerNav): Vector3[] {
+  const spacingX = getRenderSettings().panels.spacingX;
+  const corners: Vector3[] = [];
+  for (let L = 0; L < 5; L++) {
+    if (nav.lod >= 2 && nav.expandedLayer === L) continue;
+    const shift = shiftedPanelX(L, spacingX, nav) - (L - 2) * spacingX;
+    for (const p of panelCornerPoints(L)) corners.push(new Vector3(p.x + shift, p.y, p.z));
+  }
+  return corners;
+}
+
+export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): ExplorerLayout {
+  const spacingX = getRenderSettings().panels.spacingX;
+  const expandHalf = expandHalfWidth(spacingX, nav);
+  const picks: LayoutPickNode[] = [];
+  const routes: ExplorerLayout["routes"] = [];
+  const bounds = { min: new Vector3(Infinity, Infinity, Infinity), max: new Vector3(-Infinity, -Infinity, -Infinity) };
+
+  const touch = (p: Vector3) => {
+    bounds.min.min(p);
+    bounds.max.max(p);
+  };
+
+  const addPick = (
+    id: string,
+    p: Vector3,
+    pickable: boolean,
+    half?: [number, number, number],
+    focus = true,
+  ) => {
+    picks.push({ id, world: [p.x, p.y, p.z], pickable });
+    if (!focus) return;
+    if (half) {
+      touch(new Vector3(p.x - half[0], p.y - half[1], p.z - half[2]));
+      touch(new Vector3(p.x + half[0], p.y + half[1], p.z + half[2]));
+    } else {
+      touch(p);
+    }
+  };
+
+  if (nav.lod === 0) {
+    for (const id of LOD0_CHAIN) {
+      const p = lod0World(id, spacingX);
+      addPick(id, p, true, SOLID_HALF.lod0);
+    }
+    for (let i = 0; i < LOD0_CHAIN.length - 1; i++) {
+      const a = lod0World(LOD0_CHAIN[i], spacingX);
+      const b = lod0World(LOD0_CHAIN[i + 1], spacingX);
+      routes.push({
+        from: LOD0_CHAIN[i],
+        to: LOD0_CHAIN[i + 1],
+        role: "tensor",
+        points: [
+          [a.x, a.y, a.z],
+          [b.x, b.y, b.z],
+        ],
+      });
+    }
+  } else if (nav.lod === 1) {
+    const nodes = nodesForLod(graph, 1, nav.expandedLayer);
+    for (const n of nodes) {
+      if (n.kind === "group" && n.layer !== undefined) continue;
+      const p = ioNodePosition(n, spacingX, nav);
+      addPick(n.id, p, true, undefined, false);
+    }
+    for (const e of graph.edges) {
+      if (!nodes.find((x) => x.id === e.from) || !nodes.find((x) => x.id === e.to)) continue;
+      const a = ioNodePosition(nodeById(graph, e.from)!, spacingX, nav);
+      const b = ioNodePosition(nodeById(graph, e.to)!, spacingX, nav);
+      routes.push({ from: e.from, to: e.to, role: e.role, points: [[a.x, a.y, a.z], [b.x, b.y, b.z]] });
+    }
+    for (const p of explorerPanelCorners(nav)) touch(p);
+  } else if (nav.lod === 2 && nav.expandedLayer !== null) {
+    const L = nav.expandedLayer;
+    const cx = shiftedPanelX(L, spacingX, nav);
+    const stages = nodesForLod(graph, 2, L).filter((n) => n.stage !== undefined);
+    const hideOwner = nav.detail?.ownerId ?? null;
+    for (const n of stages) {
+      if (hideOwner && n.id === hideOwner && nav.detail) continue;
+      addPick(n.id, stageWorld(n.stage!, cx), true, SOLID_HALF.lod2);
+    }
+    for (const e of graph.edges) {
+      const fa = nodeById(graph, e.from);
+      const tb = nodeById(graph, e.to);
+      if (fa?.stage === undefined || tb?.stage === undefined || fa.layer !== L || tb.layer !== L) continue;
+      const pa = stageWorld(fa.stage, cx);
+      const pb = stageWorld(tb.stage, cx);
+      const mid = pa.clone().lerp(pb, 0.5);
+      if (e.role === "residual") mid.z -= 0.42;
+      else if (e.role === "branch") mid.y += 0.22;
+      routes.push({
+        from: e.from,
+        to: e.to,
+        role: e.role,
+        points: [
+          [pa.x, pa.y, pa.z],
+          [mid.x, mid.y, mid.z],
+          [pb.x, pb.y, pb.z],
+        ],
+      });
+    }
+  }
+
+  if (!Number.isFinite(bounds.min.x)) {
+    bounds.min.set(-4, -1, -1);
+    bounds.max.set(4, 1, 1);
+  }
+
+  let detailAnchor: [number, number, number] | null = null;
+  if (nav.detail && nav.detail.mode !== "none" && nav.expandedLayer !== null) {
+    const cx = shiftedPanelX(nav.expandedLayer, spacingX, nav);
+    const anchorV = stageWorld(detailStageFromOwner(nav.detail.ownerId), cx);
+    detailAnchor = [anchorV.x, anchorV.y, anchorV.z];
+    const rows = nav.detail.rows ?? (nav.detail.mode === "operation" ? (nav.operationTrace?.terms?.length ?? 64) : 64);
+    const cols = nav.detail.cols ?? (nav.detail.mode === "operation" ? 1 : 64);
+    const box = detailFocusAabb(anchorV, nav.detail.mode, rows, cols);
+    clearDetailVolume(picks, routes, box, nav.detail.ownerId, anchorV.x);
+    bounds.min.copy(box.min);
+    bounds.max.copy(box.max);
+  }
+
+  const focusCenter = bounds.min.clone().add(bounds.max).multiplyScalar(0.5);
+  revisionCounter++;
+
+  return {
+    revision: revisionCounter,
+    spacingX,
+    expandHalf,
+    picks,
+    routes,
+    sceneBounds: { min: bounds.min, max: bounds.max },
+    focusCenter,
+    panelLayers: nav.lod >= 1 ? [0, 1, 2, 3, 4] : [],
+    detailAnchor,
+    detailOwnerHidden: nav.detail?.ownerId ?? null,
+  };
+}
+
+function insideBox(
+  box: { min: Vector3; max: Vector3 },
+  x: number,
+  y: number,
+  z: number,
+  pad = 0,
+): boolean {
+  return (
+    x >= box.min.x - pad &&
+    x <= box.max.x + pad &&
+    y >= box.min.y - pad &&
+    y <= box.max.y + pad &&
+    z >= box.min.z - pad &&
+    z <= box.max.z + pad
+  );
+}
+
+function pushOut(
+  w: [number, number, number],
+  box: { min: Vector3; max: Vector3 },
+  ownerX: number,
+): [number, number, number] {
+  const margin = 6;
+  if (w[0] <= ownerX) return [Math.min(w[0], box.min.x - margin), w[1], w[2]];
+  return [Math.max(w[0], box.max.x + margin), w[1], w[2]];
+}
+
+function segmentHits(
+  a: [number, number, number],
+  b: [number, number, number],
+  box: { min: Vector3; max: Vector3 },
+): boolean {
+  for (let s = 0; s <= 8; s++) {
+    const t = s / 8;
+    if (insideBox(box, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 0.05)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Move LOD2 context outside the detail volume and bend edges over it. */
+export function clearDetailVolume(
+  picks: { id: string; world: [number, number, number] }[],
+  routes: { points: [number, number, number][] }[],
+  box: { min: Vector3; max: Vector3 },
+  ownerId: string,
+  ownerX: number,
+): void {
+  for (const pick of picks) {
+    if (pick.id === ownerId) continue;
+    pick.world = pushOut(pick.world, box, ownerX);
+  }
+  for (const route of routes) {
+    const pts = route.points;
+    if (pts.length < 2) continue;
+    let hit = false;
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (segmentHits(pts[i], pts[i + 1], box)) hit = true;
+    }
+    const a = pushOut(pts[0], box, ownerX);
+    const b = pushOut(pts[pts.length - 1], box, ownerX);
+    const left = a[0] < box.min.x && b[0] < box.min.x;
+    const right = a[0] > box.max.x && b[0] > box.max.x;
+    route.points = hit && !left && !right ? [] : [a, b];
+  }
+}
+
+function ioNodePosition(n: ModelNode, spacingX: number, nav: ExplorerNav): Vector3 {
+  if (n.parentId === "input") {
+    const base = lod0World("input", spacingX);
+    const idx = ["input/text", "input/tokenizer", "input/ids"].indexOf(n.id);
+    return new Vector3(base.x + 0.35 * spacingX, (idx - 1) * 0.22, 0);
+  }
+  if (n.parentId === "embedding") return lod0World("embedding", spacingX).add(new Vector3(0, 0.15, 0));
+  if (n.parentId === "output") {
+    const base = lod0World("output", spacingX);
+    const order = ["output/final_rms", "output/projection", "output/logits", "output/softmax", "output/prediction"];
+    const i = order.indexOf(n.id);
+    return new Vector3(base.x + (i - 2) * 0.28 * spacingX, 0, 0);
+  }
+  if (n.layer !== undefined) return new Vector3(shiftedPanelX(n.layer, spacingX, nav), 0, 0);
+  return lod0World(n.id, spacingX);
+}
+
+export function worldForNodeId(layout: ExplorerLayout, id: string): [number, number, number] | null {
+  const hit = layout.picks.find((p) => p.id === id);
+  return hit ? hit.world : null;
+}
+
+/** @deprecated use buildExplorerLayout */
+export function nodeWorldPosition(
+  node: ModelNode,
+  lod: ExplorerLod,
+  expandedLayer: number | null,
+): [number, number, number] {
+  const layout = buildExplorerLayout({ nodes: [node], edges: [] } as ModelGraph, { lod, expandedLayer });
+  const hit = layout.picks.find((p) => p.id === node.id);
+  if (hit) return hit.world;
+  const graph = { nodes: [node], edges: [] };
+  void graph;
+  const sx = getRenderSettings().panels.spacingX;
+  if (lod === 0 && node.parentId === null) {
+    const p = lod0World(node.id, sx);
+    return [p.x, p.y, p.z];
+  }
+  return [0, 0, 0];
+}
+
+export function visibleExplorerNodes(graph: ModelGraph, lod: ExplorerLod, expandedLayer: number | null): ModelNode[] {
+  return nodesForLod(graph, lod, expandedLayer);
+}
+
+export function visibleExplorerEdges(
+  graph: ModelGraph,
+  lod: ExplorerLod,
+  expandedLayer: number | null,
+  _visibleIds: Set<string>,
+) {
+  if (lod === 0) {
+    const pairs: { from: string; to: string; role: ModelEdge["role"] }[] = [];
+    for (let i = 0; i < LOD0_CHAIN.length - 1; i++) {
+      pairs.push({ from: LOD0_CHAIN[i], to: LOD0_CHAIN[i + 1], role: "tensor" });
+    }
+    return pairs.map((p) => ({ id: `${p.from}->${p.to}`, ...p }));
+  }
+  const visible = new Set(nodesForLod(graph, lod, expandedLayer).map((n) => n.id));
+  return graph.edges.filter((e) => visible.has(e.from) && visible.has(e.to));
+}

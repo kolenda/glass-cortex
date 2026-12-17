@@ -1,0 +1,1041 @@
+/// <reference lib="webworker" />
+import { GC_STAGE_ATTENTION_PROBS, GC_STAGE_LOGITS } from "../inspection/stages";
+import { runResultFromSnapshot } from "../inspection/selectors";
+import type { PositionSnapshot, SessionInfo, TensorDescriptor } from "../inspection/types";
+import {
+  clearInspectionCache,
+  dropSessionCaches,
+  getCachedKv,
+  getCachedPosition,
+  getCachedSensitivity,
+  getCachedTile,
+  getCachedTrace,
+  putCachedKv,
+  putCachedPosition,
+  putCachedSensitivity,
+  putCachedTile,
+  putCachedTrace,
+} from "../inspection/cache";
+import { softmaxTop5FromLogits } from "../inspection/distribution";
+import { setFp32Bridge } from "../inspection/fp32";
+import { traceOpId } from "../inspection/operationTrace";
+import type { OperationTrace } from "../inspection/operationTrace";
+import { runVerifyOperationsSuite } from "../inspection/verifyOperationsSuite";
+import type { KvSliceReader, WeightTileReader } from "../inspection/tensorResolver";
+import { validateSnapshot } from "../inspection/validateSnapshot";
+import { SENS_FLOATS } from "../sensitivity";
+import type { CompareRequest, WorkerIn, WorkerOut, RunResult } from "./types";
+
+type TensorDescEmbind = {
+  stage: number;
+  layer: number;
+  head: number;
+  offsetFloats: number;
+  rows: number;
+  cols: number;
+  rank: number;
+};
+
+type GlassModule = {
+  HEAPU8: Uint8Array;
+  _malloc: (n: number) => number;
+  _free: (p: number) => void;
+  initEngine: (mPtr: number, mLen: number, tPtr: number, tLen: number) => string;
+  runPrompt: (text: string) => {
+    ids: number[];
+    logits: number[];
+    attention: number[][];
+    error: string;
+  };
+  analyzePrompt: (text: string) => {
+    ids: number[];
+    logits: number[];
+    attention: number[][];
+    blockOutputs: number[];
+    layerAttention: number[][][];
+    sensitivity: number[];
+    nLayers: number;
+    dim: number;
+    error: string;
+  };
+  maxSeqLen: () => number;
+  decodeToken: (prev: number, id: number) => string;
+  openSession: (text: string) => {
+    sessionId: number;
+    ids: number[];
+    schemaVersion: number;
+    nTokens: number;
+    error: string;
+  };
+  capturePosition: (sessionId: number, position: number) => {
+    position: number;
+    schemaVersion: number;
+    floatCount: number;
+    values: number[];
+    descriptors: TensorDescEmbind[] | EmbindVec<TensorDescEmbind>;
+    error: string;
+  };
+  closeSession: (sessionId: number) => void;
+  startSensitivity: (ids: EmbindVectorInt) => { sensitivity: number[]; error: string };
+  startSensitivityBlocks: (ids: EmbindVectorInt, blocks: EmbindVectorFloat) => {
+    sensitivity: number[];
+    error: string;
+  };
+  stepSensitivity: (steps: number) => { done: number; error: string };
+  freeSensitivity: () => void;
+  peekSensitivity: () => number[];
+  getTensorCatalog: () => {
+    tensorDetailApiVersion: number;
+    dim: number;
+    sharedClassifier: number;
+    weights: { weightId: number; name: string; rows: number; cols: number }[];
+    error: string;
+  };
+  readWeightTile: (
+    weightId: number,
+    layer: number,
+    r0: number,
+    r1: number,
+    c0: number,
+    c1: number,
+  ) => { data: number[]; rows: number; cols: number; error: string };
+  readKvSlice: (
+    sessionId: number,
+    layer: number,
+    kind: number,
+    kvHead: number,
+    t0: number,
+    t1: number,
+    queryPosition: number,
+  ) => { data: number[]; rows: number; cols: number; error: string };
+  fp32Op: (op: string, a: number, b: number) => number;
+  shutdownEngine: () => void;
+};
+
+let mod: GlassModule | null = null;
+let heldSessionA: number | null = null;
+let heldSessionB: number | null = null;
+function captureKey(sessionId: number, position: number) {
+  return `${sessionId}:${position}`;
+}
+
+function normalizeIds(ids: number[] | string | ArrayLike<number>): number[] {
+  if (typeof ids === "string") {
+    return ids
+      .split(",")
+      .map((x) => parseInt(x.trim(), 10))
+      .filter((x) => Number.isFinite(x));
+  }
+  return Array.from(ids, (x) => Number(x));
+}
+
+
+let activeRunId = 0;
+let cancelRunId: number | null = null;
+let fibersCancelRunId: number | null = null;
+let fibersRunning = false;
+let lastCompare:
+  | {
+      runId: number;
+      sideA: InspectionSideResult;
+      sideB: InspectionSideResult;
+    }
+  | null = null;
+
+const WASM_CACHE_BUST = "gc3.1-ops-v1";
+
+async function loadModule(): Promise<GlassModule> {
+  const scriptUrl = new URL(`/wasm/glass-cortex.js?v=${WASM_CACHE_BUST}`, self.location.origin).href;
+  const wasmUrl = new URL(`/wasm/glass-cortex.wasm?v=${WASM_CACHE_BUST}`, self.location.origin).href;
+  const imported = await import(/* @vite-ignore */ scriptUrl);
+  const create = (imported.default ?? imported.createGlassCortexModule) as (opts?: {
+    locateFile?: (p: string) => string;
+  }) => Promise<GlassModule>;
+  return create({ locateFile: (p) => (p.endsWith(".wasm") ? wasmUrl : p) });
+}
+
+type EmbindVec<T> = { size: () => number; get: (i: number) => T };
+
+type EmbindVectorInt = EmbindVec<number> & { push_back: (n: number) => void };
+type EmbindVectorFloat = EmbindVec<number> & { push_back: (n: number) => void };
+
+function toVectorInt(ids: number[]): EmbindVectorInt {
+  const Vec = (mod as unknown as { VectorInt: new () => EmbindVectorInt }).VectorInt;
+  const v = new Vec();
+  for (const id of ids) v.push_back(id | 0);
+  return v;
+}
+
+function toVectorFloat(data: ArrayLike<number>): EmbindVectorFloat {
+  const Vec = (mod as unknown as { VectorFloat: new () => EmbindVectorFloat }).VectorFloat;
+  const v = new Vec();
+  for (let i = 0; i < data.length; i++) v.push_back(Number(data[i]));
+  return v;
+}
+
+function embindToArray<T>(value: T[] | EmbindVec<T>): T[] {
+  if (Array.isArray(value)) return value;
+  if (value && typeof (value as EmbindVec<T>).size === "function") {
+    const vec = value as EmbindVec<T>;
+    const out: T[] = [];
+    for (let i = 0; i < vec.size(); i++) out.push(vec.get(i));
+    return out;
+  }
+  return [];
+}
+
+function writeBuffer(heap: Uint8Array, malloc: (n: number) => number, data: ArrayBuffer) {
+  const ptr = malloc(data.byteLength);
+  heap.set(new Uint8Array(data), ptr);
+  return { ptr, len: data.byteLength };
+}
+
+function softmaxTop5(logits: number[], decode: (id: number) => string): RunResult["top5"] {
+  return softmaxTop5FromLogits(logits, decode);
+}
+
+function runGolden(text: string): RunResult | { error: string } {
+  if (!mod) return { error: "module not ready" };
+  const raw = mod.runPrompt(text);
+  if (raw.error) return { error: raw.error };
+  const ids = embindToArray(raw.ids);
+  const labels: string[] = [];
+  let prev = 0;
+  for (const id of ids) {
+    labels.push(mod.decodeToken(prev, id));
+    prev = id;
+  }
+  const logits = new Float32Array(embindToArray(raw.logits));
+  const attention = embindToArray(raw.attention).map((row) =>
+    new Float32Array(embindToArray(row as number[] | EmbindVec<number>)),
+  );
+  const lastId = ids[ids.length - 1] ?? 0;
+  const emptySens = new Float32Array(SENS_FLOATS);
+  return {
+    ids,
+    tokenLabels: labels,
+    logits,
+    attention,
+    top5: softmaxTop5([...logits], (id) => mod!.decodeToken(lastId, id)),
+    blockOutputs: new Float32Array(0),
+    layerAttention: [],
+    sensitivity: emptySens,
+    nLayers: 5,
+    dim: 64,
+  };
+}
+
+function tokenLabelsFromIds(ids: number[]): string[] {
+  const labels: string[] = [];
+  let prev = 0;
+  for (const id of ids) {
+    labels.push(mod!.decodeToken(prev, id));
+    prev = id;
+  }
+  return labels;
+}
+
+function descFromEmbind(raw: TensorDescEmbind[] | EmbindVec<TensorDescEmbind>): TensorDescriptor[] {
+  const list = embindToArray(raw as TensorDescEmbind[] | EmbindVec<TensorDescEmbind>);
+  return list.map((d) => ({
+    stage: d.stage,
+    layer: d.layer,
+    head: d.head,
+    offsetFloats: d.offsetFloats,
+    rows: d.rows,
+    cols: d.cols,
+    rank: d.rank,
+  }));
+}
+
+function logitsFromSnapshot(snap: PositionSnapshot, vocab: number): Float32Array {
+  const d = snap.descriptors.find((x) => x.stage === GC_STAGE_LOGITS);
+  if (d) return snap.values.slice(d.offsetFloats, d.offsetFloats + vocab);
+  const off = snap.floatCount - vocab;
+  if (off >= 0 && snap.values.length >= off + vocab) {
+    return snap.values.slice(off, off + vocab);
+  }
+  return new Float32Array(vocab);
+}
+
+function attentionL4FromSnapshot(
+  snap: PositionSnapshot,
+  nLayers: number,
+  nHeads: number,
+  w: number,
+): Float32Array[] {
+  const l = nLayers - 1;
+  const desc = snap.descriptors.find(
+    (x) => x.stage === GC_STAGE_ATTENTION_PROBS && x.layer === l && x.head === -1,
+  );
+  const out: Float32Array[] = [];
+  for (let h = 0; h < nHeads; h++) {
+    const row = new Float32Array(w);
+    if (desc) {
+      const off = desc.offsetFloats + h * w;
+      row.set(snap.values.subarray(off, off + w));
+    }
+    out.push(row);
+  }
+  return out;
+}
+
+type InspectionSideResult = {
+  run: RunResult;
+  sessionId: number;
+  position: number;
+  snapshot: PositionSnapshot;
+  inspectionMeta: { schemaVersion: number; descCount: number; floatCount: number };
+};
+
+function loadCapture(sessionId: number, position: number): PositionSnapshot | { error: string } {
+  if (!mod) return { error: "module not ready" };
+  const hit = getCachedPosition(sessionId, position);
+  if (hit) return hit;
+  const capRaw = mod.capturePosition(sessionId, position);
+  if (capRaw.error) return { error: capRaw.error };
+  const snap: PositionSnapshot = {
+    sessionId,
+    position: capRaw.position,
+    schemaVersion: capRaw.schemaVersion,
+    floatCount: capRaw.floatCount,
+    values: new Float32Array(embindToArray(capRaw.values)),
+    descriptors: descFromEmbind(capRaw.descriptors),
+    timingMs: 0,
+  };
+  const validation = validateSnapshot(snap);
+  if (!validation.ok) return { error: validation.error };
+  putCachedPosition(snap);
+  return snap;
+}
+
+function weightReader(modelKey: string): WeightTileReader {
+  return (weightId, layer, r0, r1, c0, c1) => {
+    const key = `${modelKey}:w:${weightId}:${layer}:${r0},${r1},${c0},${c1}`;
+    const hit = getCachedTile(key);
+    if (hit) return hit;
+    if (!mod) return { error: "module not ready" };
+    const raw = mod.readWeightTile(weightId, layer, r0, r1, c0, c1);
+    if (raw.error) return { error: raw.error };
+    const data = new Float32Array(embindToArray(raw.data));
+    putCachedTile(key, data);
+    return data;
+  };
+}
+
+function kvReader(modelKey: string, sessionId: number): KvSliceReader {
+  return (layer, kind, kvHead, t0, t1, queryPosition) => {
+    const key = `${modelKey}:kv:${sessionId}:${layer}:${kind}:${kvHead}:${t0},${t1}@${queryPosition}`;
+    const hit = getCachedKv(key);
+    if (hit) return hit;
+    if (!mod) return { error: "module not ready" };
+    const raw = mod.readKvSlice(sessionId, layer, kind === "K" ? 0 : 1, kvHead, t0, t1, queryPosition);
+    if (raw.error) return { error: raw.error };
+    const data = new Float32Array(embindToArray(raw.data));
+    putCachedKv(key, data);
+    return data;
+  };
+}
+
+function traceCacheKey(sessionId: number, p: number, layer: number, stage: number, idx: number) {
+  return `${sessionId}:${p}:trace:${layer}:${stage}:${idx}`;
+}
+
+function runInspectionSide(text: string, runId: number): InspectionSideResult | { error: string } {
+  if (!mod) return { error: "module not ready" };
+  if (cancelRunId === runId) return { error: "cancelled" };
+  const t0 = performance.now();
+  const sessRaw = mod.openSession(text);
+  if (sessRaw.error) return { error: `openSession: ${sessRaw.error}` };
+  const ids = normalizeIds(embindToArray(sessRaw.ids));
+  if (ids.length < 1) return { error: "openSession: empty token sequence" };
+  const position = ids.length - 1;
+  if (cancelRunId === runId) return { error: "cancelled" };
+  let capRaw;
+  try {
+    capRaw = mod.capturePosition(sessRaw.sessionId, position);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return {
+      error: `capturePosition(${position}): ${msg}. Try hard refresh (Ctrl+Shift+R) — stale WASM cache often causes this.`,
+    };
+  }
+  if (capRaw.error) return { error: `capturePosition: ${capRaw.error}` };
+  if (cancelRunId === runId) return { error: "cancelled" };
+  const snap: PositionSnapshot = {
+    sessionId: sessRaw.sessionId,
+    position: capRaw.position,
+    schemaVersion: capRaw.schemaVersion,
+    floatCount: capRaw.floatCount,
+    values: new Float32Array(embindToArray(capRaw.values)),
+    descriptors: descFromEmbind(capRaw.descriptors),
+    timingMs: performance.now() - t0,
+  };
+  const snapOk = validateSnapshot(snap);
+  if (!snapOk.ok) return { error: `capture: ${snapOk.error}` };
+  const nLayers = 5;
+  const dim = 64;
+  const nHeads = 8;
+  const session: SessionInfo = {
+    sessionId: sessRaw.sessionId,
+    schemaVersion: sessRaw.schemaVersion,
+    ids,
+    tokenLabels: tokenLabelsFromIds(ids),
+    nLayers,
+    dim,
+    nHeads,
+    seqLen: mod.maxSeqLen(),
+  };
+  const vocab =
+    snap.descriptors.find((d) => d.stage === GC_STAGE_LOGITS)?.rows ??
+    logitsFromSnapshot(snap, 512).length;
+  const logits = logitsFromSnapshot(snap, vocab);
+  const attention = attentionL4FromSnapshot(snap, nLayers, nHeads, position + 1);
+  const lastId = ids[position] ?? 0;
+  const run = runResultFromSnapshot(session, snap, logits, attention, softmaxTop5([...logits], (id) =>
+    mod!.decodeToken(lastId, id),
+  ));
+  const inspectionMeta = {
+    schemaVersion: capRaw.schemaVersion,
+    descCount: descFromEmbind(capRaw.descriptors).length,
+    floatCount: capRaw.floatCount,
+  };
+  putCachedPosition(snap);
+  return { run, sessionId: sessRaw.sessionId, position, snapshot: snap, inspectionMeta };
+}
+
+const SENS_PAIRS_TOTAL = (5 - 1) * 64;
+const SENS_STEP_CHUNK = 4;
+
+function yieldToWorker(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function blockOutputsFromSnap(snap: PositionSnapshot, nLayers: number, dim: number): Float32Array {
+  const out = new Float32Array(nLayers * dim);
+  for (let l = 0; l < nLayers; l++) {
+    const d = snap.descriptors.find((x) => x.stage === 17 && x.layer === l);
+    if (d) out.set(snap.values.subarray(d.offsetFloats, d.offsetFloats + dim), l * dim);
+  }
+  return out;
+}
+
+async function runSensitivityJob(
+  sessionId: number,
+  ids: number[],
+  position: number,
+  blocks: Float32Array,
+  runId: number,
+  side: "A" | "B",
+): Promise<Float32Array | { error: string; timingMs: number }> {
+  if (!mod) return { error: "module not ready", timingMs: 0 };
+  const cached = getCachedSensitivity(sessionId, position);
+  if (cached) return cached;
+
+  const prefix = normalizeIds(ids).slice(0, position + 1);
+  const t0 = performance.now();
+  let start = mod.startSensitivityBlocks(toVectorInt(prefix), toVectorFloat(blocks));
+  if (start.error) start = mod.startSensitivity(toVectorInt(prefix));
+  if (start.error) return { error: start.error, timingMs: performance.now() - t0 };
+  const sensHandle = start.sensitivity;
+
+  let done = 0;
+  let progressed = 0;
+  while (!done) {
+    if (fibersCancelRunId === runId) {
+      mod.freeSensitivity();
+      return { error: "cancelled", timingMs: performance.now() - t0 };
+    }
+    const step = mod.stepSensitivity(SENS_STEP_CHUNK);
+    if (step.error) {
+      mod.freeSensitivity();
+      return { error: step.error, timingMs: performance.now() - t0 };
+    }
+    done = step.done;
+    progressed = Math.min(SENS_PAIRS_TOTAL, progressed + SENS_STEP_CHUNK);
+    const fraction = progressed / SENS_PAIRS_TOTAL;
+    const progress: WorkerOut = {
+      type: "sensitivityProgress",
+      runId,
+      side,
+      fraction,
+      message: `Computing fibers ${side}… ${Math.round(fraction * 100)}%`,
+    };
+    self.postMessage(progress);
+    await yieldToWorker();
+  }
+  const live = embindToArray(mod.peekSensitivity());
+  const out = new Float32Array(live.length ? live : embindToArray(sensHandle));
+  mod.freeSensitivity();
+  putCachedSensitivity(sessionId, position, out);
+  return out;
+}
+
+async function runFibersPipeline(
+  runId: number,
+  sideA: InspectionSideResult,
+  sideB: InspectionSideResult,
+  positionA: number,
+  positionB: number,
+) {
+  if (fibersRunning) {
+    fibersCancelRunId = runId;
+    let spin = 0;
+    while (fibersRunning && spin++ < 4000) await yieldToWorker();
+  }
+  fibersRunning = true;
+  fibersCancelRunId = null;
+  const t0 = performance.now();
+
+  try {
+  const sensA = await runSensitivityJob(
+    sideA.sessionId,
+    sideA.run.ids,
+    positionA,
+    sideA.run.blockOutputs,
+    runId,
+    "A",
+  );
+  if ("error" in sensA && sensA.error !== "cancelled") {
+    self.postMessage({
+      type: "sensitivityDone",
+      runId,
+      ok: false,
+      error: `A: ${sensA.error}`,
+    } satisfies WorkerOut);
+    return;
+  }
+  if ("error" in sensA) return;
+
+  const sensB = await runSensitivityJob(
+    sideB.sessionId,
+    sideB.run.ids,
+    positionB,
+    sideB.run.blockOutputs,
+    runId,
+    "B",
+  );
+  const timingMs = performance.now() - t0;
+  if ("error" in sensB) {
+    self.postMessage({
+      type: "sensitivityDone",
+      runId,
+      ok: false,
+      error: sensB.error === "cancelled" ? "cancelled" : `B: ${sensB.error}`,
+      timingMs,
+    } satisfies WorkerOut);
+    return;
+  }
+
+  self.postMessage({
+    type: "sensitivityDone",
+    runId,
+    ok: true,
+    sensitivityA: sensA,
+    sensitivityB: sensB,
+    timingMs,
+  } satisfies WorkerOut);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    self.postMessage({
+      type: "sensitivityDone",
+      runId,
+      ok: false,
+      error: message,
+    } satisfies WorkerOut);
+  } finally {
+    fibersRunning = false;
+  }
+}
+
+async function ensureEngine() {
+  if (mod) return;
+  mod = await loadModule();
+  const modelUrl = new URL("/models/stories260K/stories260K.bin", self.location.origin);
+  const tokUrl = new URL("/models/stories260K/tok512.bin", self.location.origin);
+  const [modelBuf, tokBuf] = await Promise.all([
+    fetch(modelUrl).then((r) => {
+      if (!r.ok) throw new Error(`model fetch failed: ${r.status}`);
+      return r.arrayBuffer();
+    }),
+    fetch(tokUrl).then((r) => {
+      if (!r.ok) throw new Error(`tokenizer fetch failed: ${r.status}`);
+      return r.arrayBuffer();
+    }),
+  ]);
+  const m = writeBuffer(mod.HEAPU8, mod._malloc, modelBuf);
+  const t = writeBuffer(mod.HEAPU8, mod._malloc, tokBuf);
+  const err = mod.initEngine(m.ptr, m.len, t.ptr, t.len) as unknown as string;
+  mod._free(m.ptr);
+  mod._free(t.ptr);
+  if (err) throw new Error(err);
+  setFp32Bridge({
+    exp: (x) => mod!.fp32Op("exp", x, 0),
+    sqrt: (x) => mod!.fp32Op("sqrt", x, 0),
+    pow: (x, y) => mod!.fp32Op("pow", x, y),
+    sin: (x) => mod!.fp32Op("sin", x, 0),
+    cos: (x) => mod!.fp32Op("cos", x, 0),
+  });
+}
+
+self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
+  const msg = ev.data;
+  try {
+    if (msg.type === "cancel") {
+      cancelRunId = msg.runId;
+      fibersCancelRunId = msg.runId;
+      return;
+    }
+    if (msg.type === "capturePosition") {
+      await ensureEngine();
+      const req = msg;
+      if (cancelRunId === req.runId) {
+        self.postMessage({
+          type: "capturePosition",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: "cancelled",
+        } satisfies WorkerOut);
+        return;
+      }
+      const loaded = loadCapture(req.sessionId, req.position);
+      if ("error" in loaded) {
+        self.postMessage({
+          type: "capturePosition",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: loaded.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      self.postMessage({
+        type: "capturePosition",
+        requestId: req.requestId,
+        runId: req.runId,
+        ok: true,
+        snapshot: loaded,
+      } satisfies WorkerOut);
+      return;
+    }
+    if (msg.type === "computeSensitivity") {
+      await ensureEngine();
+      const req = msg;
+      if (!lastCompare || lastCompare.runId !== req.runId) return;
+      const sidePack = req.side === "A" ? lastCompare.sideA : lastCompare.sideB;
+      const sessionId = req.sessionId;
+      const snap = loadCapture(sessionId, req.position);
+      if ("error" in snap) {
+        self.postMessage({
+          type: "sensitivityDone",
+          runId: req.runId,
+          ok: false,
+          error: snap.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      const blocks = blockOutputsFromSnap(snap, 5, 64);
+      const sens = await runSensitivityJob(
+        sessionId,
+        normalizeIds(sidePack.run.ids),
+        req.position,
+        blocks,
+        req.runId,
+        req.side,
+      );
+      if ("error" in sens) {
+        self.postMessage({
+          type: "sensitivityDone",
+          runId: req.runId,
+          ok: false,
+          error: sens.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      const patch =
+        req.side === "A"
+          ? { sensitivityA: sens, sensitivityB: lastCompare.sideB.run.sensitivity }
+          : { sensitivityA: lastCompare.sideA.run.sensitivity, sensitivityB: sens };
+      self.postMessage({
+        type: "sensitivityDone",
+        runId: req.runId,
+        ok: true,
+        ...patch,
+        timingMs: 0,
+      } satisfies WorkerOut);
+      return;
+    }
+    if (msg.type === "computeFibers") {
+      await ensureEngine();
+      const req = msg;
+      if (!lastCompare || lastCompare.runId !== req.runId) {
+        self.postMessage({
+          type: "sensitivityDone",
+          runId: req.runId,
+          ok: false,
+          error: "stale compare (runId)",
+        } satisfies WorkerOut);
+        return;
+      }
+      if (heldSessionA == null || heldSessionB == null) {
+        self.postMessage({
+          type: "sensitivityDone",
+          runId: req.runId,
+          ok: false,
+          error: "missing inspection session",
+        } satisfies WorkerOut);
+        return;
+      }
+      const snapA = loadCapture(heldSessionA, req.positionA);
+      const snapB = loadCapture(heldSessionB, req.positionB);
+      if ("error" in snapA || "error" in snapB) {
+        self.postMessage({
+          type: "sensitivityDone",
+          runId: req.runId,
+          ok: false,
+          error: "error" in snapA ? snapA.error : snapB.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      const blocksA = blockOutputsFromSnap(snapA, 5, 64);
+      const blocksB = blockOutputsFromSnap(snapB, 5, 64);
+      const sideA = { ...lastCompare.sideA, run: { ...lastCompare.sideA.run, blockOutputs: blocksA } };
+      const sideB = { ...lastCompare.sideB, run: { ...lastCompare.sideB.run, blockOutputs: blocksB } };
+      void runFibersPipeline(req.runId, sideA, sideB, req.positionA, req.positionB);
+      return;
+    }
+    if (msg.type === "inspectTensor") {
+      await ensureEngine();
+      const req = msg;
+      if (req.weightId != null) {
+        const data = weightReader("stories260K")(req.weightId, req.layer ?? 0, req.r0 ?? 0, req.r1 ?? 0, req.c0 ?? 0, req.c1 ?? 0);
+        if ("error" in data) {
+          self.postMessage({
+            type: "inspectTensor",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: false,
+            error: data.error,
+          } satisfies WorkerOut);
+          return;
+        }
+        const rows = (req.r1 ?? 0) - (req.r0 ?? 0);
+        const cols = (req.c1 ?? 0) - (req.c0 ?? 0);
+        const owned = new Float32Array(data);
+        self.postMessage(
+          {
+            type: "inspectTensor",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: true,
+            rows,
+            cols,
+            data: owned,
+          } satisfies WorkerOut,
+          { transfer: [owned.buffer] },
+        );
+        return;
+      }
+      if (req.kvKind != null && req.kvHead != null && req.t0 != null && req.t1 != null && req.layer != null) {
+        const data = kvReader("stories260K", req.sessionId)(
+          req.layer,
+          req.kvKind,
+          req.kvHead,
+          req.t0,
+          req.t1,
+          req.queryPosition,
+        );
+        if ("error" in data) {
+          self.postMessage({
+            type: "inspectTensor",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: false,
+            error: data.error,
+          } satisfies WorkerOut);
+          return;
+        }
+        const ownedKv = new Float32Array(data);
+        self.postMessage(
+          {
+            type: "inspectTensor",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: true,
+            rows: req.t1 - req.t0,
+            cols: 8,
+            data: ownedKv,
+          } satisfies WorkerOut,
+          { transfer: [ownedKv.buffer] },
+        );
+        return;
+      }
+      self.postMessage({
+        type: "inspectTensor",
+        requestId: req.requestId,
+        runId: req.runId,
+        revision: req.revision,
+        ok: false,
+        error: "inspectTensor: specify weightId or kv slice",
+      } satisfies WorkerOut);
+      return;
+    }
+    if (msg.type === "runOperationsVerify") {
+      await ensureEngine();
+      const req = msg;
+      if (!lastCompare || lastCompare.runId !== req.runId) {
+        self.postMessage({
+          type: "runOperationsVerify",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: "no compare for runId",
+        } satisfies WorkerOut);
+        return;
+      }
+      const traceForRun = (
+        sessionId: number,
+        position: number,
+        layer: number,
+        stage: number,
+        outputIndex: number,
+        side: "A" | "B",
+      ): OperationTrace => {
+        const loaded = loadCapture(sessionId, position);
+        if ("error" in loaded) {
+          return {
+            resultRef: { layer, stage, index: outputIndex },
+            resultValue: NaN,
+            operands: [],
+            steps: [],
+            error: loaded.error,
+          };
+        }
+        const sidePack = side === "B" ? lastCompare!.sideB : lastCompare!.sideA;
+        const session: SessionInfo = {
+          sessionId,
+          schemaVersion: loaded.schemaVersion,
+          ids: sidePack.run.ids ?? [],
+          tokenLabels: sidePack.run.tokenLabels ?? [],
+          nLayers: 5,
+          dim: 64,
+          nHeads: 8,
+          seqLen: mod!.maxSeqLen(),
+        };
+        const services = {
+          readWeight: weightReader("stories260K"),
+          readKv: kvReader("stories260K", sessionId),
+        };
+        return traceOpId(
+          loaded,
+          session,
+          { modelKey: "stories260K", sessionId, side, p: position },
+          layer,
+          stage,
+          outputIndex,
+          services,
+        );
+      };
+      try {
+        const report = runVerifyOperationsSuite({
+          runId: req.runId,
+          sessionIdA: lastCompare.sideA.sessionId,
+          sessionIdB: lastCompare.sideB.sessionId,
+          posB: lastCompare.sideB.position,
+          idsA: lastCompare.sideA.run.ids ?? [],
+          idsB: lastCompare.sideB.run.ids ?? [],
+          lenA: lastCompare.sideA.run.ids?.length ?? 0,
+          loadCapture,
+          trace: traceForRun,
+          readWeight: weightReader("stories260K"),
+          readKv: (sessionId) => kvReader("stories260K", sessionId),
+        });
+        self.postMessage({
+          type: "runOperationsVerify",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: report.ok,
+          report,
+        } satisfies WorkerOut);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        self.postMessage({
+          type: "runOperationsVerify",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: message,
+        } satisfies WorkerOut);
+      }
+      return;
+    }
+    if (msg.type === "inspectOperation") {
+      await ensureEngine();
+      const req = msg;
+      const loaded = loadCapture(req.sessionId, req.position);
+      if ("error" in loaded) {
+        self.postMessage({
+          type: "inspectOperation",
+          requestId: req.requestId,
+          runId: req.runId,
+          revision: req.revision,
+          ok: false,
+          error: loaded.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      const cacheKey = traceCacheKey(req.sessionId, req.position, req.layer, req.stage, req.outputIndex);
+      const cached = getCachedTrace<import("../inspection/operationTrace").OperationTrace>(cacheKey);
+      if (cached) {
+        self.postMessage({
+          type: "inspectOperation",
+          requestId: req.requestId,
+          runId: req.runId,
+          revision: req.revision,
+          ok: true,
+          trace: cached,
+        } satisfies WorkerOut);
+        return;
+      }
+      const sidePack =
+        lastCompare && lastCompare.runId === req.runId
+          ? req.side === "B"
+            ? lastCompare.sideB
+            : lastCompare.sideA
+          : null;
+      const session: SessionInfo = {
+        sessionId: req.sessionId,
+        schemaVersion: loaded.schemaVersion,
+        ids: sidePack?.run.ids ?? [],
+        tokenLabels: sidePack?.run.tokenLabels ?? [],
+        nLayers: 5,
+        dim: 64,
+        nHeads: 8,
+        seqLen: mod!.maxSeqLen(),
+      };
+      const services = {
+        readWeight: weightReader("stories260K"),
+        readKv: kvReader("stories260K", req.sessionId),
+      };
+      const trace = traceOpId(loaded, session, { modelKey: "stories260K", sessionId: req.sessionId, side: req.side, p: req.position }, req.layer, req.stage, req.outputIndex, services);
+      putCachedTrace(cacheKey, trace);
+      self.postMessage({
+        type: "inspectOperation",
+        requestId: req.requestId,
+        runId: req.runId,
+        revision: req.revision,
+        ok: !trace.error,
+        error: trace.error,
+        trace,
+      } satisfies WorkerOut);
+      return;
+    }
+    if (msg.type === "init") {
+      await ensureEngine();
+      const cat = mod!.getTensorCatalog();
+      const out: WorkerOut = {
+        type: "ready",
+        maxSeqLen: mod!.maxSeqLen(),
+        capabilities: {
+          tensorDetail: !cat.error,
+          inspectOps: !cat.error,
+          schemaVersion: 2,
+        },
+      };
+      self.postMessage(out);
+      return;
+    }
+    if (msg.type === "compare") {
+      await ensureEngine();
+      const req = msg as CompareRequest;
+      activeRunId = req.runId;
+      cancelRunId = null;
+      fibersCancelRunId = null;
+      const progress = (message: string, fraction?: number) => {
+        const p: WorkerOut = { type: "progress", runId: req.runId, message, fraction };
+        self.postMessage(p);
+      };
+      if (heldSessionA != null) {
+        dropSessionCaches(heldSessionA);
+        mod!.closeSession(heldSessionA);
+      }
+      if (heldSessionB != null) {
+        dropSessionCaches(heldSessionB);
+        mod!.closeSession(heldSessionB);
+      }
+      heldSessionA = heldSessionB = null;
+      clearInspectionCache();
+
+      const tCompare0 = performance.now();
+      progress("Running prompt A (session)…", 0.1);
+      const sideA = runInspectionSide(req.promptA, req.runId);
+      if ("error" in sideA) {
+        self.postMessage({
+          type: "compare",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: sideA.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      heldSessionA = sideA.sessionId;
+      progress("Running prompt B…", 0.55);
+      const sideB = runInspectionSide(req.promptB, req.runId);
+      if ("error" in sideB) {
+        self.postMessage({
+          type: "compare",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: sideB.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      heldSessionB = sideB.sessionId;
+      if (cancelRunId === req.runId) {
+        self.postMessage({
+          type: "compare",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: "cancelled",
+        } satisfies WorkerOut);
+        return;
+      }
+      const compareMs = performance.now() - tCompare0;
+      progress("Done", 1);
+      const ok: WorkerOut = {
+        type: "compare",
+        requestId: req.requestId,
+        runId: req.runId,
+        ok: true,
+        a: sideA.run,
+        b: sideB.run,
+        maxSeqLen: mod!.maxSeqLen(),
+        sessionIdA: sideA.sessionId,
+        sessionIdB: sideB.sessionId,
+        positionA: sideA.position,
+        positionB: sideB.position,
+        sensitivityReady: false,
+        inspectionMeta: sideA.inspectionMeta,
+        snapshotA: sideA.snapshot,
+        snapshotB: sideB.snapshot,
+        timingCompareMs: compareMs,
+      };
+      lastCompare = { runId: req.runId, sideA, sideB };
+      self.postMessage(ok);
+    }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    self.postMessage({ type: "error", message } satisfies WorkerOut);
+  }
+};
+
+export type { RunResult };
+export { runGolden };

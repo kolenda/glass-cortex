@@ -1,0 +1,202 @@
+import { Line, Text } from "@react-three/drei";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useFrame, useThree } from "@react-three/fiber";
+import type { ThreeEvent } from "@react-three/fiber";
+import { Color, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
+import type { OperationTrace } from "../inspection/operationTrace";
+import { detailCenterY, MATRIX_LONG } from "./detailLayout";
+import { detailViewProbe } from "./detailProbe";
+
+type Props = {
+  anchor: [number, number, number];
+  trace: OperationTrace;
+  termIndex?: number;
+  /** When set, product bars use B−A instead of the active side. */
+  termDeltas?: (number | "N/A")[] | null;
+  onPickTerm?: (i: number) => void;
+};
+
+const _mat = new Matrix4();
+const _q = new Quaternion();
+const _s = new Vector3();
+const _p = new Vector3();
+const _c = new Color();
+
+function tone(v: number, span: number, hot: boolean): Color {
+  const t = Math.max(-1, Math.min(1, v / Math.max(1e-8, span)));
+  const mag = Math.min(1, Math.abs(t));
+  if (t >= 0) _c.setRGB(0.55 + 0.45 * mag, 0.4 + 0.25 * mag, 0.22);
+  else _c.setRGB(0.18, 0.55 + 0.3 * mag, 0.78 + 0.15 * mag);
+  if (hot) _c.lerp(new Color("#ffffff"), 0.62);
+  return _c;
+}
+
+function absSpan(data: ArrayLike<number>): number {
+  let m = 1e-6;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (typeof v === "number" && Number.isFinite(v)) m = Math.max(m, Math.abs(v));
+  }
+  return m;
+}
+
+export function OperationField({ anchor, trace, termIndex, termDeltas, onPickTerm }: Props) {
+  const xRef = useRef<InstancedMesh>(null);
+  const wRef = useRef<InstancedMesh>(null);
+  const cRef = useRef<InstancedMesh>(null);
+  const sRef = useRef<InstancedMesh>(null);
+  const { camera, size } = useThree();
+  const terms = trace.terms ?? [];
+  const n = terms.length;
+  const [hover, setHover] = useState<number | null>(null);
+  const active = termIndex ?? hover;
+  const xs = trace.series?.x;
+  const ws = trace.series?.w;
+  const linear = !!xs && !!ws && xs.length === n && ws.length === n && n > 0;
+  const prefixes = trace.prefixes ?? [];
+  const height = Math.min(MATRIX_LONG, Math.max(2.6, Math.min(n, 172) * 0.072));
+  const y0 = detailCenterY(anchor[1], height);
+  const columns = linear
+    ? [
+        { id: "x", x: anchor[0] - 1.35, data: xs!, span: absSpan(xs!) },
+        { id: "w", x: anchor[0] - 0.45, data: ws!, span: absSpan(ws!) },
+        { id: "c", x: anchor[0] + 0.45, data: terms, span: absSpan(terms) },
+        {
+          id: "s",
+          x: anchor[0] + 1.35,
+          data: terms.map((_, i) => prefixes[i + 1] ?? prefixes[prefixes.length - 1] ?? 0),
+          span: absSpan(prefixes),
+        },
+      ]
+    : [{ id: "c", x: anchor[0], data: terms, span: absSpan(terms) }];
+  const deltaSpan = useMemo(() => {
+    if (!termDeltas) return 1;
+    const nums = termDeltas.filter((v): v is number => v !== "N/A");
+    return absSpan(nums);
+  }, [termDeltas]);
+
+  useFrame(() => {
+    const top = new Vector3(anchor[0], y0 + height / 2, anchor[2]).project(camera);
+    const bot = new Vector3(anchor[0], y0 - height / 2, anchor[2]).project(camera);
+    detailViewProbe.mode = "operation";
+    detailViewProbe.rows = n;
+    detailViewProbe.cols = linear ? 4 : 1;
+    detailViewProbe.opBars = n;
+    detailViewProbe.opSpanPx = Math.abs(top.y - bot.y) * size.height * 0.5;
+    detailViewProbe.spanPx = detailViewProbe.opSpanPx;
+    detailViewProbe.cellPx = n > 0 ? detailViewProbe.opSpanPx / n : 0;
+    detailViewProbe.tiles = n;
+  });
+
+  useLayoutEffect(() => {
+    const paint = (mesh: InstancedMesh | null, data: ArrayLike<number>, x: number, span: number, kind: string) => {
+      if (!mesh) return;
+      mesh.count = n;
+      const step = height / Math.max(1, n);
+      for (let i = 0; i < n; i++) {
+        const raw = kind === "c" && termDeltas && termDeltas[i] !== "N/A" ? (termDeltas[i] as number) : data[i];
+        const y = y0 + height / 2 - (i + 0.5) * step;
+        const hot = active === i;
+        _p.set(x, y, anchor[2]);
+        _s.set(hot ? 0.16 : 0.11, step * 0.78, hot ? 0.16 : 0.1);
+        _mat.compose(_p, _q, _s);
+        mesh.setMatrixAt(i, _mat);
+        tone(typeof raw === "number" ? raw : 0, kind === "c" && termDeltas ? deltaSpan : span, hot);
+        mesh.setColorAt(i, _c);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    };
+    if (linear) {
+      paint(xRef.current, columns[0].data, columns[0].x, columns[0].span, "x");
+      paint(wRef.current, columns[1].data, columns[1].x, columns[1].span, "w");
+      paint(cRef.current, columns[2].data, columns[2].x, columns[2].span, "c");
+      paint(sRef.current, columns[3].data, columns[3].x, columns[3].span, "s");
+    } else {
+      paint(cRef.current, terms, anchor[0], absSpan(terms), "c");
+      if (xRef.current) xRef.current.count = 0;
+      if (wRef.current) wRef.current.count = 0;
+      if (sRef.current) sRef.current.count = 0;
+    }
+  }, [linear, n, height, y0, anchor, active, termDeltas, columns, terms, deltaSpan]);
+
+  const onClick = (e: ThreeEvent<MouseEvent>) => {
+    e.stopPropagation();
+    if (e.instanceId == null) return;
+    onPickTerm?.(e.instanceId);
+  };
+  const onMove = (e: ThreeEvent<PointerEvent>) => {
+    e.stopPropagation();
+    if (e.instanceId != null) setHover(e.instanceId);
+  };
+  const path = useMemo(() => {
+    if (active == null || n < 1) return null;
+    const step = height / n;
+    const y = y0 + height / 2 - (active + 0.5) * step;
+    const xs = linear
+      ? [anchor[0] - 1.35, anchor[0] - 0.45, anchor[0] + 0.45, anchor[0] + 1.35, anchor[0] + 2.15]
+      : [anchor[0], anchor[0] + 1.15];
+    return xs.map((x) => [x, y, anchor[2]] as [number, number, number]);
+  }, [active, n, height, y0, anchor, linear]);
+  const result = trace.captured ?? trace.resultValue;
+  const resultColor = Number.isFinite(result) && result < 0 ? "#22d3ee" : "#fbbf24";
+
+  return (
+    <group>
+      <instancedMesh ref={xRef} args={[undefined, undefined, 512]} onClick={onClick} frustumCulled={false} renderOrder={6}>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshBasicMaterial toneMapped={false} fog={false} />
+      </instancedMesh>
+      <instancedMesh ref={wRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={6}>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshBasicMaterial toneMapped={false} fog={false} />
+      </instancedMesh>
+      <instancedMesh
+        ref={cRef}
+        args={[undefined, undefined, 512]}
+        onClick={onClick}
+        onPointerMove={onMove}
+        onPointerOut={() => setHover(null)}
+        frustumCulled={false}
+        renderOrder={6}
+      >
+        <boxGeometry args={[1, 1, 1]} />
+        <meshBasicMaterial toneMapped={false} fog={false} />
+      </instancedMesh>
+      <instancedMesh ref={sRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={6}>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshBasicMaterial toneMapped={false} fog={false} />
+      </instancedMesh>
+      <mesh position={[anchor[0] + (linear ? 2.15 : 1.15), y0, anchor[2]]} renderOrder={7} frustumCulled={false}>
+        <sphereGeometry args={[0.22, 18, 18]} />
+        <meshBasicMaterial color={resultColor} toneMapped={false} fog={false} />
+      </mesh>
+      {path ? <Line points={path} color="#ffffff" lineWidth={2.5} /> : null}
+      {linear ? (
+        <>
+          <Text position={[anchor[0] - 1.35, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.14} color="#e8eef6" anchorX="center">Input</Text>
+          <Text position={[anchor[0] - 0.9, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.2} color="#f8fafc" anchorX="center">×</Text>
+          <Text position={[anchor[0] - 0.45, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.14} color="#e8eef6" anchorX="center">Weight</Text>
+          <Text position={[anchor[0], y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.18} color="#f8fafc" anchorX="center">=</Text>
+          <Text position={[anchor[0] + 0.45, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.14} color="#e8eef6" anchorX="center">Product</Text>
+          <Text position={[anchor[0] + 0.9, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.18} color="#f8fafc" anchorX="center">Σ</Text>
+          <Text position={[anchor[0] + 1.35, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.13} color="#e8eef6" anchorX="center">Running sum</Text>
+          <Text position={[anchor[0] + 1.75, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.18} color="#f8fafc" anchorX="center">→</Text>
+          <Text position={[anchor[0] + 2.15, y0 + height / 2 + 0.32, anchor[2]]} fontSize={0.14} color="#e8eef6" anchorX="center">Output</Text>
+        </>
+      ) : null}
+      {Number.isFinite(result) ? (
+        <Text
+          position={[anchor[0] + (linear ? 2.15 : 1.15), y0 + 0.38, anchor[2]]}
+          fontSize={0.16}
+          color="#f8fafc"
+          anchorX="center"
+          outlineWidth={0.008}
+          outlineColor="#020617"
+        >
+          {result.toFixed(3)}
+        </Text>
+      ) : null}
+    </group>
+  );
+}
