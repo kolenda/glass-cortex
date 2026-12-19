@@ -7,7 +7,7 @@ const _t = new Vector3();
 const _dir = new Vector3();
 
 export function CameraExportBridge() {
-  const { camera } = useThree();
+  const { camera, controls } = useThree();
 
   useEffect(() => {
     (
@@ -26,7 +26,7 @@ export function CameraExportBridge() {
       if (!(camera instanceof PerspectiveCamera)) {
         return { fov: 19, distance: 14, yawDeg: 0, pitchDeg: 12, targetX: 0, targetY: 0, targetZ: 0 };
       }
-      const target = sceneFocus();
+      const target = (controls as {target?:Vector3}|null)?.target ?? sceneFocus();
       _dir.copy(camera.position).sub(target);
       const distance = _dir.length();
       const pitchDeg = (Math.asin(_dir.y / Math.max(distance, 1e-6)) * 180) / Math.PI;
@@ -44,7 +44,7 @@ export function CameraExportBridge() {
     return () => {
       delete (window as unknown as { __gcCameraExport?: unknown }).__gcCameraExport;
     };
-  }, [camera]);
+  }, [camera,controls]);
 
   return null;
 }

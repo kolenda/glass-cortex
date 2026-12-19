@@ -64,8 +64,17 @@ typedef struct GcSession {
     int* ids;
     int n_tokens;
     int schema_version;
-    float* key_kv;   /* packed [n_layers * n_tokens * kv_dim] */
+    float* key_kv;   /* packed [n_layers, kv_capacity, kv_dim] */
     float* value_kv;
+    int kv_capacity;
+    int vocab_size;
+    float* end_logits;
+    float* pending_logits;
+    float* undo_logits;
+    int pending;
+    int pending_token;
+    int undo_valid;
+    uint32_t scratch_epoch;
 } GcSession;
 
 typedef struct GcSensitivityJob {
@@ -78,12 +87,25 @@ typedef struct GcSensitivityJob {
     float* sens_out;
 } GcSensitivityJob;
 
-int glasscortex_encode_prompt(const char* text, int* ids, int* n_out, char* error, size_t error_cap);
+int glasscortex_encode_prompt(const char* text, int* ids, int ids_cap, int* n_out, char* error, size_t error_cap);
 
 uint32_t glasscortex_inspection_float_count(int position);
 
 int glasscortex_open_session(const char* text, GcSession* out, int* last_position,
                              char* error, size_t error_cap);
+int glasscortex_open_session_ids(const int* ids, int n, GcSession* out, int* last_position,
+                                 char* error, size_t error_cap);
+int glasscortex_session_limit(void);
+int glasscortex_session_propose(GcSession* session, int token_id, char* error, size_t error_cap);
+int glasscortex_session_commit(GcSession* session, int token_id, char* error, size_t error_cap);
+void glasscortex_session_abort(GcSession* session);
+int glasscortex_session_uncommit(GcSession* session, char* error, size_t error_cap);
+int glasscortex_session_end_logits(const GcSession* session, float* dest, size_t dest_floats,
+                                   char* error, size_t error_cap);
+uint32_t glasscortex_session_kv_hash(const GcSession* session);
+int glasscortex_session_kv_bytes(const GcSession* session);
+int glasscortex_forward_count(void);
+int glasscortex_kv_restore_count(void);
 int glasscortex_capture_position(const GcSession* session, int position,
                                  GcPositionCapture* out, char* error, size_t error_cap);
 void glasscortex_free_position_capture(GcPositionCapture* cap);

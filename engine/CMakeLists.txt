@@ -16,7 +16,7 @@ target_link_options(glass-cortex-wasm PRIVATE
     "-sMODULARIZE=1"
     "-sEXPORT_NAME=createGlassCortexModule"
     "-sEXPORT_ES6=1"
-    "-sENVIRONMENT=web,worker"
+    "-sENVIRONMENT=web,worker,node"
     "-sALLOW_MEMORY_GROWTH=1"
     "-sASSERTIONS=1"
     "-sEXPORTED_RUNTIME_METHODS=HEAPU8"

@@ -1,11 +1,14 @@
 import { useMemo, useState } from "react";
 import { buildModelGraph, graphNeighbors, nodeById } from "./modelGraph";
 import { STAGE_LABELS } from "./stages";
+import { softmaxDistribution } from "./distribution";
 import { stats1d } from "./tensorStats";
 import type { PositionSnapshot } from "./types";
 import { TensorHeatmap } from "./TensorHeatmap";
 import { presentationGrid } from "./tensorPresentation";
 import { AttentionRows } from "./AttentionRows";
+import { InspectionValueField } from "./InspectionValueField";
+import { VisualizationLegend } from "./VisualizationLegend";
 import { OperationInspector } from "./OperationInspector";
 import type { OperationTrace } from "./operationTrace";
 import { activationSlice } from "./tensorResolver";
@@ -32,6 +35,7 @@ type Props = {
   matrixShape?: { rows: number; cols: number } | null;
   matrixValues?: Float32Array | null;
   operationTrace?: OperationTrace | null;
+  operationTraceB?: OperationTrace | null;
   operationLoading?: boolean;
   operationError?: string | null;
   onTraceTermIndex?: (i: number) => void;
@@ -82,6 +86,7 @@ export function ComponentInspector({
   matrixShape,
   matrixValues,
   operationTrace,
+  operationTraceB,
   operationLoading,
   operationError,
   onTraceTermIndex,
@@ -93,7 +98,8 @@ export function ComponentInspector({
   const neighbors = nodeId ? graphNeighbors(graph, nodeId) : { inputs: [], outputs: [] };
   const w = position + 1;
 
-  const viewA =
+  const asDisplayed=(v:{values:Float32Array;rows:number;cols:number}|null)=>v&&(nodeId==="output/softmax"||nodeId==="output/prediction")?{...v,values:Float32Array.from(softmaxDistribution(v.values).probs)}:v;
+  const viewA =asDisplayed(
     snap && stage !== undefined && layer !== undefined
       ? viewForStage(snap, layer, stage, head, w)
       : snap && stage === 19
@@ -103,9 +109,9 @@ export function ComponentInspector({
               ? { values: snap.values.subarray(d.offsetFloats, d.offsetFloats + d.rows), rows: d.rows, cols: 1 }
               : null;
           })()
-        : null;
+        : null);
 
-  const viewB =
+  const viewB =asDisplayed(
     snapOther && stage !== undefined && layer !== undefined
       ? viewForStage(snapOther, layer, stage, head, positionOther + 1)
       : snapOther && stage === 19
@@ -119,7 +125,7 @@ export function ComponentInspector({
                 }
               : null;
           })()
-        : null;
+        : null);
 
   const displayView =
     dataSide === "B" && viewB
@@ -146,7 +152,7 @@ export function ComponentInspector({
       <h3 className="gc-subhead">{nodeLabel}</h3>
       <p className="gc-inspector-meta">
         Side {side} · position {position}
-        {layer !== undefined ? ` · L${layer}` : ""}
+        {layer !== undefined && layer>=0 ? ` · L${layer}` : ""}
         {stageName ? ` · ${stageName}` : ""}
         {head >= 0 ? ` · H${head}` : ""}
         {viewA ? ` · shape ${viewA.rows}×${viewA.cols}` : ""}
@@ -263,6 +269,7 @@ export function ComponentInspector({
       {operationTrace && traceTermIndex != null && layer !== undefined && stage !== undefined ? (
         <TermPathReadout
           trace={operationTrace}
+          traceB={operationTraceB}
           termIndex={traceTermIndex}
           snap={snap}
           snapOther={snapOther}
@@ -283,7 +290,7 @@ export function ComponentInspector({
             else onNavigateNode?.(`block/${ref.layer}/${ref.stage}`);
           }}
           onConsumer={(layer, stage) => {
-            if (layer < 0) onNavigateNode?.(stage === 19 ? "output/probs" : "output/final_rms");
+            if (layer < 0) onNavigateNode?.(stage === 19 ? "output/softmax" : "output/final_rms");
             else onNavigateNode?.(`block/${layer}/${stage}`);
           }}
         />
@@ -292,17 +299,8 @@ export function ComponentInspector({
   );
 }
 
-function formatNum(v: number | undefined): string {
-  if (typeof v !== "number" || !Number.isFinite(v)) return "missing";
-  return String(v);
-}
-
 function Field({ id, value }: { id: string; value: number }) {
-  return (
-    <span data-testid={id} data-value={String(value)}>
-      {String(value)}
-    </span>
-  );
+  return <InspectionValueField id={id} value={value} />;
 }
 
 function MatrixPickReadout({
@@ -377,8 +375,26 @@ function MatrixPickReadout({
   );
 }
 
+export function PinnedValueTable(props: {
+  trace: OperationTrace;
+  traceB?: OperationTrace | null;
+  termIndex: number;
+  snap: PositionSnapshot | null;
+  snapOther: PositionSnapshot | null;
+  layer: number;
+  stage: number;
+}) {
+  return (
+    <div className="gc-value-pin" data-testid="value-pin">
+      <TermPathReadout {...props} />
+      <VisualizationLegend encoding="activations" dataSide="diff" overlay="none" deltaAvailable variant="contrib" />
+    </div>
+  );
+}
+
 function TermPathReadout({
   trace,
+  traceB,
   termIndex,
   snap,
   snapOther,
@@ -386,6 +402,7 @@ function TermPathReadout({
   stage,
 }: {
   trace: OperationTrace;
+  traceB?: OperationTrace | null;
   termIndex: number;
   snap: PositionSnapshot | null;
   snapOther: PositionSnapshot | null;
@@ -405,6 +422,7 @@ function TermPathReadout({
     xB: xB?.[termIndex],
     weight: trace.series?.w?.[termIndex],
     product: trace.terms?.[termIndex],
+    productB: traceB?.terms?.[termIndex],
     runningSum: trace.prefixes?.[termIndex + 1],
     outputA: outputIndex >= 0 ? yA?.[outputIndex] : undefined,
     outputB: outputIndex >= 0 ? yB?.[outputIndex] : undefined,
@@ -419,19 +437,46 @@ function TermPathReadout({
   return (
     <div className="gc-inspector-meta" data-testid="term-path">
       <div>
-        x[{facts.inputIndex}] → W[{facts.outputIndex},{facts.inputIndex}] → product → Σ → y[{facts.outputIndex}]
+        x[{facts.inputIndex}] → W[{facts.outputIndex},{facts.inputIndex}] → y[{facts.outputIndex}]
       </div>
-      <div>
-        xA <Field id="path-x-a" value={facts.xA} /> xB <Field id="path-x-b" value={facts.xB} /> W <Field id="path-w" value={facts.weight} />
-      </div>
-      <div>
-        productA <Field id="path-product-a" value={facts.productA} /> productB <Field id="path-product-b" value={facts.productB} /> Δ{" "}
-        <Field id="path-product-delta" value={facts.productDelta} />
-      </div>
-      <div>
-        runningSum <Field id="path-sum" value={facts.runningSum} /> yA <Field id="path-y-a" value={facts.outputA} /> yB{" "}
-        <Field id="path-y-b" value={facts.outputB} />
-      </div>
+      <table className="gc-value-table">
+        <thead>
+          <tr>
+            <th>Value</th>
+            <th>A</th>
+            <th>B</th>
+            <th>Δ</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>x[{facts.inputIndex}]</td>
+            <td><Field id="path-x-a" value={facts.xA} /></td>
+            <td><Field id="path-x-b" value={facts.xB} /></td>
+            <td><Field id="path-x-delta" value={facts.xB - facts.xA} /></td>
+          </tr>
+          <tr>
+            <td>W</td>
+            <td colSpan={3}><Field id="path-w" value={facts.weight} /></td>
+          </tr>
+          <tr>
+            <td>product</td>
+            <td><Field id="path-product-a" value={facts.productA} /></td>
+            <td><Field id="path-product-b" value={facts.productB} /></td>
+            <td><Field id="path-product-delta" value={facts.productDelta} /></td>
+          </tr>
+          <tr>
+            <td>sum</td>
+            <td colSpan={3}><Field id="path-sum" value={facts.runningSum} /></td>
+          </tr>
+          <tr>
+            <td>y[{facts.outputIndex}]</td>
+            <td><Field id="path-y-a" value={facts.outputA} /></td>
+            <td><Field id="path-y-b" value={facts.outputB} /></td>
+            <td><Field id="path-y-delta" value={facts.outputB - facts.outputA} /></td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   );
 }

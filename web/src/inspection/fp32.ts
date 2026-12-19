@@ -18,6 +18,11 @@ export function f32(x: number): number {
   return Math.fround(x);
 }
 
+/** c = f32(f32(x) · f32(W)). Shared by traces, the inspector and Difference Explorer. */
+export function linearTerm(x: number, w: number): number {
+  return f32(f32(x) * f32(w));
+}
+
 export function fp32Exp(x: number): number {
   const v = bridge ? bridge.exp(x) : Math.exp(x);
   return f32(v);

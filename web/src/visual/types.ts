@@ -20,4 +20,8 @@ export type ComponentVisual = {
   activation: number;
   role: VisualRole;
   layerTint: "cyan" | "amber" | "neutral";
+  intensity?: number;
+  signed?: boolean;
+  missing?: boolean;
+  overflow?: boolean;
 };

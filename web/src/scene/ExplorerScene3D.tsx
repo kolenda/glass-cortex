@@ -1,9 +1,12 @@
+import { globalStages } from "./navigationModel";
+import { softmaxDistribution } from "../inspection/distribution";
 import { Billboard, Text } from "@react-three/drei";
 import { useFrame, useThree } from "@react-three/fiber";
-import { useMemo } from "react";
-import type { ThreeEvent } from "@react-three/fiber";
+import { useMemo, useRef } from "react";
+import { InstancedMesh, Matrix4, MeshBasicMaterial, SphereGeometry, Color } from "three";
+
 import { Quaternion, Vector3 } from "three";
-import { buildModelGraph, nodeById, type ModelNode } from "../inspection/modelGraph";
+import { buildModelGraph, type ModelNode } from "../inspection/modelGraph";
 import type { DataSide } from "./sceneTypes";
 import type { RunResult } from "../worker/types";
 import type { ComponentVisual } from "../visual/types";
@@ -15,6 +18,9 @@ import {
   type ExplorerLayout,
 } from "./explorerLayout3d";
 import { GlassPanels } from "./GlassPanels";
+import { FiberInstancedRenderer } from "./FiberInstancedRenderer";
+import { SelectionRing } from "./SelectionRing";
+import { linearTerm } from "../inspection/fp32";
 import { ComponentField } from "./ComponentField";
 import { getRenderSettings } from "../render/renderSettingsStore";
 import { dimWorld } from "./layoutRuntime";
@@ -25,6 +31,15 @@ import { TensorField } from "./TensorField";
 import { OperationField } from "./OperationField";
 import { detailViewProbe } from "./detailProbe";
 import { activationSlice } from "../inspection/tensorResolver";
+import {
+  lod0NodeMeasure,
+  residualRms,
+  residualValue,
+  stageMeasureSide,
+} from "../inspection/liveMeasures";
+import { exceedsScale, rmsRgb, scaleIntensity, signedRgb } from "../inspection/scaleMap";
+import { scaleM } from "../inspection/scaleProfile";
+import { buildResidualFibers, RESIDUAL_FIBER_CAPACITY } from "./residualFibers";
 
 const ROLE_COLOR: Record<string, string> = {
   tensor: "#67e8f9",
@@ -79,6 +94,7 @@ type Props = {
   dataSide: DataSide;
   detail: ExplorerDetailPath | null;
   operationTrace: OperationTrace | null;
+  operationTraceB?: OperationTrace | null;
   snapA: PositionSnapshot | null;
   snapB: PositionSnapshot | null;
   inspectPositionA: number;
@@ -89,6 +105,14 @@ type Props = {
   matrixWeightA: Float32Array | null;
   matrixWeightB: Float32Array | null;
   matrixWeightShape: { rows: number; cols: number } | null;
+  sensitivityFibers?: import("../visual/types").FiberVisual[];
+  fiberAnimate?: boolean;
+  onSelectResidual?: (sel: import("./sceneTypes").SceneSelection) => void;
+  residualSelection?: import("./sceneTypes").SceneSelection;
+  linkMode?: import("./matrixLinks").MatrixLinkMode;
+  encoding?: "structure" | "activations" | "weights";
+  attentionHead?: number;
+  deltaAvailable?: boolean;
 };
 
 function tensorViewForNode(
@@ -98,7 +122,7 @@ function tensorViewForNode(
   head: number,
   position: number,
 ): { values: Float32Array; rows: number; cols: number } | null {
-  if (!snap || layer === undefined || stage === undefined) return null;
+  if (!snap || snap.position!==position || layer === undefined || stage === undefined) return null;
   const w = position + 1;
   const d = snap.descriptors.find((x) => x.stage === stage && x.layer === layer);
   if (!d) return null;
@@ -174,30 +198,25 @@ function solidColor(id: string, stage: number | undefined, selected: boolean): s
   return "#cbd5e1";
 }
 
-function activationValue(
-  sideA: RunResult | null,
-  sideB: RunResult | null,
-  dataSide: DataSide,
-  index: number,
-): number {
-  const va = sideA?.blockOutputs?.[index] ?? 0;
-  const vb = sideB?.blockOutputs?.[index] ?? va;
-  if (dataSide === "B" && sideB) return vb;
-  if (dataSide === "diff" && sideB) return vb - va;
-  return va;
+function rgbHex(rgb: [number, number, number]): string {
+  const c = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, "0");
+  return `#${c(rgb[0])}${c(rgb[1])}${c(rgb[2])}`;
 }
 
 function explorerActivations(
-  sideA: RunResult | null,
-  sideB: RunResult | null,
+  snapA: PositionSnapshot | null,
+  snapB: PositionSnapshot | null,
   dataSide: DataSide,
   lod: ExplorerLod,
   expandedLayer: number | null,
+  encoding: "structure" | "activations" | "weights",
+  deltaAvailable: boolean,
 ): ComponentVisual[] {
-  const dim = sideA?.dim || 64;
-  const layers = sideA?.nLayers || 5;
+  const dim = 64;
+  const layers = 5;
   const sx = getRenderSettings().panels.spacingX;
   const nav = { lod, expandedLayer };
+  const M = scaleM("residualSigned").M;
   const out: ComponentVisual[] = [];
   for (let L = 0; L < layers; L++) {
     if (lod >= 2 && expandedLayer === L) continue;
@@ -205,13 +224,20 @@ function explorerActivations(
     for (let d = 0; d < dim; d++) {
       const p = dimWorld(L, d);
       p.x += shift;
+      const value = residualValue(snapA, snapB, L, d, dataSide, deltaAvailable);
+      const missing = value == null;
+      const activation = value ?? 0;
       out.push({
         layer: L,
         dim: d,
         position: [p.x, p.y, p.z],
-        activation: activationValue(sideA, sideB, dataSide, L * dim + d),
+        activation,
         role: "normal",
         layerTint: L <= 1 ? "cyan" : L >= 3 ? "amber" : "neutral",
+        intensity: encoding === "activations" && !missing ? scaleIntensity(activation, M) : undefined,
+        signed: true,
+        missing: encoding === "activations" ? missing : false,
+        overflow: encoding === "activations" && !missing ? exceedsScale(activation, M) : false,
       });
     }
   }
@@ -240,7 +266,7 @@ function Tube({
   const q = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), dir.multiplyScalar(1 / len));
   return (
     <mesh
-      position={[mid.x, mid.y, mid.z]}
+      userData={{navRoute:{a,b,len}}} position={[mid.x, mid.y, mid.z]}
       quaternion={q}
       frustumCulled={false}
       renderOrder={0}
@@ -283,22 +309,75 @@ function SolidLabel({ text, y, size }: { text: string; y: number; size: number }
   );
 }
 
+function Lod0RouteMarkers({
+  snapA,
+  snapB,
+  dataSide,
+  deltaAvailable,
+  encoding,
+}: {
+  snapA: PositionSnapshot | null;
+  snapB: PositionSnapshot | null;
+  dataSide: DataSide;
+  deltaAvailable: boolean;
+  encoding: "structure" | "activations" | "weights";
+}) {
+  const ref = useRef<InstancedMesh>(null);
+  const geo = useMemo(() => new SphereGeometry(1, 8, 8), []);
+  const mat = useMemo(() => new MeshBasicMaterial({ toneMapped: false, fog: false }), []);
+  const M = scaleM("residualRms").M;
+  const laidOut = useRef(false);
+  useFrame(() => {
+    const mesh = ref.current;
+    if (!mesh) return;
+    const mat4 = new Matrix4();
+    const col = new Color();
+    mesh.count = 5;
+    for (let L = 0; L < 5; L++) {
+      const value = residualRms(snapA, snapB, L, dataSide, deltaAvailable);
+      if (!laidOut.current) {
+        const p = dimWorld(L, 0);
+        mat4.makeTranslation(p.x, p.y + 0.72, p.z);
+        mat4.scale(new Vector3(0.07, 0.07, 0.07));
+        mesh.setMatrixAt(L, mat4);
+      }
+      if (encoding !== "activations" || value == null) col.set("#334155");
+      else {
+        const rgb = dataSide === "diff" ? signedRgb(value, scaleIntensity(value, M)) : rmsRgb(scaleIntensity(value, M));
+        col.setRGB(rgb[0], rgb[1], rgb[2]);
+      }
+      mesh.setColorAt(L, col);
+    }
+    if (!laidOut.current) {
+      mesh.instanceMatrix.needsUpdate = true;
+      laidOut.current = true;
+    }
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  });
+  if (encoding !== "activations") return null;
+  return <instancedMesh ref={ref} args={[geo, mat, 5]} frustumCulled={false} userData={{ navPart: "lod0-rms" }} />;
+}
+
 function ExplorerProbe({
   lod,
   expandedLayer,
   layout,
   activations,
+  activationList,
   dotSample,
   dotRadius,
+  live,
 }: {
   lod: ExplorerLod;
   expandedLayer: number | null;
   layout: ExplorerLayout;
   activations: number;
+  activationList: ComponentVisual[];
   dotSample: [number, number, number] | null;
   dotRadius: number;
+  live: Record<string, unknown>;
 }) {
-  const { camera, size } = useThree();
+  const { camera, size, gl } = useThree();
   useFrame(() => {
     const halfY = lod === 0 ? SOLID_HALF.lod0[1] : lod === 2 ? SOLID_HALF.lod2[1] : SOLID_HALF.lod1[1];
     const tmp = new Vector3();
@@ -347,6 +426,38 @@ function ExplorerProbe({
       },
     };
     (window as Window & { __gcExplorer?: ExplorerProbeSnapshot }).__gcExplorer = snapshot;
+    const samples = activationList.map((c) => {
+      tmp.set(c.position[0], c.position[1], c.position[2]).project(camera);
+      return {
+        layer: c.layer,
+        dim: c.dim,
+        value: c.activation,
+        intensity: c.intensity ?? null,
+        overflow: !!c.overflow,
+        sx: (tmp.x * 0.5 + 0.5) * size.width,
+        sy: (1 - (tmp.y * 0.5 + 0.5)) * size.height,
+      };
+    });
+    const info = gl.info;
+    (window as Window & { __gcLiveRender?: unknown }).__gcLiveRender = {
+      ...live,
+      lod,
+      samples,
+      geometries: info.memory.geometries,
+      textures: info.memory.textures,
+      programs: info.programs?.length ?? 0,
+      calls: info.render.calls,
+    };
+    (window as Window & { __gcSamplePixel?: (sx: number, sy: number) => number[] }).__gcSamplePixel = (sx, sy) => {
+      const canvas = gl.domElement;
+      const dpr = gl.getPixelRatio();
+      const x = Math.max(0, Math.min(canvas.width - 1, Math.round(sx * dpr)));
+      const y = Math.max(0, Math.min(canvas.height - 1, Math.round(canvas.height - sy * dpr)));
+      const buf = new Uint8Array(4);
+      const ctx = gl.getContext();
+      ctx.readPixels(x, y, 1, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, buf);
+      return [buf[0], buf[1], buf[2], buf[3]];
+    };
   });
   return null;
 }
@@ -356,13 +467,11 @@ export function ExplorerScene3D({
   expandedLayer,
   selectedNodeId,
   onSelectNode,
-  onExpandNode,
   highlightLayer,
-  sideA,
-  sideB,
   dataSide,
   detail,
   operationTrace,
+  operationTraceB = null,
   snapA,
   snapB,
   inspectPositionA,
@@ -373,6 +482,14 @@ export function ExplorerScene3D({
   matrixWeightA,
   matrixWeightB,
   matrixWeightShape,
+  sensitivityFibers = [],
+  fiberAnimate = false,
+  onSelectResidual,
+  residualSelection = null,
+  linkMode = "selected",
+  encoding = "structure",
+  attentionHead = 2,
+  deltaAvailable = false,
 }: Props) {
   if (!detail || detail.mode === "none") detailViewProbe.mode = "none";
   const graph = useMemo(() => buildModelGraph(), []);
@@ -409,7 +526,8 @@ export function ExplorerScene3D({
     if (!detail || detail.mode !== "matrix" || !detail.tensor) return null;
     const { layer, stage } = detail.tensor;
     const head = detail.attHead ?? -1;
-    if (detail.matrixSource === "weight" && matrixWeightShape && matrixWeightA) {
+    if (detail.matrixSource === "weight") {
+      if(!matrixWeightShape || !matrixWeightA || matrixWeightShape.rows!==detail.rows || matrixWeightShape.cols!==detail.cols) return null;
       const { rows, cols } = matrixWeightShape;
       if (matrixWeightA.length !== rows * cols) return null;
       return {
@@ -419,18 +537,79 @@ export function ExplorerScene3D({
     }
     const viewA = tensorViewForNode(snapA, layer, stage, head, inspectPositionA);
     const viewB = tensorViewForNode(snapB, layer, stage, head, inspectPositionB);
-    return { viewA, viewB };
-  }, [detail, snapA, snapB, inspectPositionA, inspectPositionB, matrixWeightA, matrixWeightB, matrixWeightShape]);
+    const adapt = (v:typeof viewA) => {
+      if(!v) return null;
+      const probability = ["output/softmax","output/prediction"].includes(detail.ownerId);
+      const values = probability ? Float32Array.from(softmaxDistribution(v.values).probs) : v.values;
+      return {...v,values,rows:detail.rows ?? v.rows,cols:stage===7||stage===8?v.cols:detail.cols ?? v.cols};
+    };
+    const a=adapt(viewA), b=adapt(viewB);
+    if(dataSide==="B")return {viewA:b,viewB:b};
+    if(dataSide==="diff"&&a&&b&&a.cols!==b.cols){
+      // Compare only matching (head, token) addresses.
+      const cols=Math.min(a.cols,b.cols);
+      const trim=(v:NonNullable<typeof a>)=>({...v,cols,values:Float32Array.from({length:cols*v.rows},(_,i)=>v.values[Math.floor(i/cols)*v.cols+i%cols])});
+      return {viewA:trim(a),viewB:trim(b)};
+    }
+    return {viewA:a,viewB:b};
+  }, [detail, dataSide, snapA, snapB, inspectPositionA, inspectPositionB, matrixWeightA, matrixWeightB, matrixWeightShape]);
   const idToNode = useMemo(() => {
     const m = new Map<string, ModelNode>();
     for (const n of graph.nodes) m.set(n.id, n);
     return m;
   }, [graph]);
 
+  const fiberValues = useMemo(() => {
+    if (dataSide === "A" || !operationTrace?.series?.w || !operationTrace.terms || !detail?.tensor) return null;
+    const { layer, stage } = detail.tensor;
+    const inStage = ({ 2: 1, 3: 1, 4: 1, 10: 9, 13: 12, 14: 12, 16: 15, 19: 18 } as Record<number, number>)[stage];
+    if (inStage === undefined) return null;
+    const xB = snapB && activationSlice(snapB, layer, inStage);
+    const w = operationTrace.series.w;
+    if (!xB) return null;
+    const out = new Float32Array(operationTrace.terms.length);
+    const n = Math.min(operationTrace.terms.length, w.length, xB.length);
+    for (let i = 0; i < n; i++) {
+      const cB = linearTerm(xB[i] ?? 0, w[i] ?? 0);
+      out[i] = dataSide === "diff" ? cB - (operationTrace.terms[i] ?? 0) : cB;
+    }
+    return out;
+  }, [dataSide, operationTrace, detail, snapB]);
+
+  const fiberValuesB = useMemo(() => {
+    if (!operationTraceB?.terms) return fiberValues;
+    if (dataSide === "A") return null;
+    if (dataSide === "B") return Float32Array.from(operationTraceB.terms);
+    if (!operationTrace?.terms) return fiberValues;
+    const n = Math.max(operationTrace.terms.length, operationTraceB.terms.length);
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = operationTrace.terms[i];
+      const b = operationTraceB.terms[i];
+      out[i] = a == null || b == null ? 0 : b - a;
+    }
+    return out;
+  }, [dataSide, fiberValues, operationTrace, operationTraceB]);
+
   const activations = useMemo(
-    () => (lod >= 1 ? explorerActivations(sideA, sideB, dataSide, lod, expandedLayer) : []),
-    [sideA, sideB, dataSide, lod, expandedLayer],
+    () => (lod >= 1 ? explorerActivations(snapA, snapB, dataSide, lod, expandedLayer, encoding, deltaAvailable) : []),
+    [snapA, snapB, dataSide, lod, expandedLayer, encoding, deltaAvailable],
   );
+
+  const residualFibers = useMemo(() => {
+    if (lod !== 1 || (detail && detail.mode !== "none")) return [];
+    if (!snapA && !snapB) return [];
+    return buildResidualFibers({
+      snapA,
+      snapB,
+      dataSide,
+      deltaAvailable,
+      selection: residualSelection,
+      lod,
+      expandedLayer,
+      M: scaleM("residualSigned").M,
+    });
+  }, [lod, detail, snapA, snapB, dataSide, deltaAvailable, residualSelection, expandedLayer]);
 
   const dotSample = useMemo(() => {
     if (lod < 1) return null;
@@ -441,23 +620,6 @@ export function ExplorerScene3D({
     p.x += shiftedPanelX(layer, sx, { lod, expandedLayer }) - (layer - 2) * sx;
     return [p.x, p.y, p.z] as [number, number, number];
   }, [lod, expandedLayer]);
-
-  const onPick = (id: string) => (e: ThreeEvent<MouseEvent>) => {
-    e.stopPropagation();
-    const node = idToNode.get(id) ?? nodeById(graph, id);
-    if (!node) return;
-    const now = performance.now();
-    const prev = pickClock.t && pickClock.id === id ? pickClock : null;
-    if (prev && now - prev.t < 320) {
-      onExpandNode(node);
-      pickClock.id = "";
-      pickClock.t = 0;
-      return;
-    }
-    pickClock.id = id;
-    pickClock.t = now;
-    onSelectNode(node);
-  };
 
   const half = lod === 0 ? SOLID_HALF.lod0 : lod === 2 ? SOLID_HALF.lod2 : SOLID_HALF.lod1;
   const labelSize = lod === 0 ? 0.2 : 0.12;
@@ -477,13 +639,40 @@ export function ExplorerScene3D({
           }}
         />
       ) : null}
+      {lod === 1 ? (
+        <group userData={{ navPart: "residual" }}>
+          <FiberInstancedRenderer
+            fibers={residualFibers}
+            animate={false}
+            capacity={RESIDUAL_FIBER_CAPACITY}
+            preMapped
+            palette="residual"
+          />
+        </group>
+      ) : null}
+      {lod === 1 && sensitivityFibers.length > 0 ? (
+        <group userData={{navPart:"sensitivity"}}><FiberInstancedRenderer fibers={sensitivityFibers} animate={fiberAnimate} /></group>
+      ) : null}
+      {lod === 1 && residualSelection ? (
+        <SelectionRing layer={residualSelection.layer} dim={residualSelection.dim} />
+      ) : null}
+      {lod === 0 ? (
+        <Lod0RouteMarkers
+          snapA={snapA}
+          snapB={snapB}
+          dataSide={dataSide}
+          deltaAvailable={deltaAvailable}
+          encoding={encoding}
+        />
+      ) : null}
       {lod >= 1 ? (
         <ComponentField
           components={activations}
           renderOrder={2}
           muted={!!detail && detail.mode !== "none"}
           onSelect={(sel) => {
-            if (!sel) return;
+            if (!sel||detail) return;
+            onSelectResidual?.(sel);
             const node = idToNode.get(`block/${sel.layer}`);
             if (node) onSelectNode(node);
           }}
@@ -491,7 +680,27 @@ export function ExplorerScene3D({
       ) : null}
       {lod !== 1
         ? layout.routes.map((route) => {
-            const color = routeColor(route);
+            let color = routeColor(route);
+            if (encoding === "activations" && lod === 2) {
+              const fromStage = stageOf(route.from);
+              const layerMatch = /^block\/(\d+)\//.exec(route.from);
+              if (fromStage != null && layerMatch) {
+                const value = stageMeasureSide(
+                  snapA,
+                  snapB,
+                  Number(layerMatch[1]),
+                  fromStage,
+                  attentionHead,
+                  dataSide,
+                  deltaAvailable,
+                );
+                if (value != null) {
+                  const M = fromStage === 7 ? scaleM("scoresRowRms").M : fromStage === 8 ? scaleM("probsRowMax").M : scaleM("stageRms", fromStage).M;
+                  const intensity = scaleIntensity(value, M);
+                  color = rgbHex(dataSide === "diff" ? signedRgb(value, intensity) : rmsRgb(intensity));
+                }
+              }
+            }
             const radius = lod === 0 ? 0.046 : route.role === "branch" ? 0.016 : 0.024;
             const muted = !!detail && detail.mode !== "none";
             if (route.points.length < 2) return null;
@@ -507,77 +716,120 @@ export function ExplorerScene3D({
             ));
           })
         : null}
-      {lod !== 1
-        ? layout.picks.map((pick) => {
+      {layout.picks.map((pick) => {
         if (!pick.pickable) return null;
         const node = idToNode.get(pick.id);
         const stage = node?.stage;
         const sel = selectedNodeId === pick.id;
+        const weightStage = stage != null && [2, 3, 4, 10, 13, 14, 16].includes(stage);
+        const encodingDim = (encoding === "weights" && !weightStage) || (encoding === "activations" && weightStage);
         const name =
           lod === 2 && stage !== undefined
             ? (STAGE_SHORT[stage] ?? node?.label ?? pick.id)
             : lod === 0
               ? lod0Name(pick.id)
               : (node?.label ?? pick.id);
+        let nodeColor = solidColor(pick.id, stage, sel);
+        let liveValue: number | null = null;
+        if (encoding === "activations" && !sel) {
+          if (lod === 0) {
+            const m = lod0NodeMeasure(pick.id, snapA, snapB, dataSide, deltaAvailable);
+            liveValue = m.value;
+            if (liveValue != null) {
+              const M =
+                pick.id === "output"
+                  ? scaleM(dataSide === "diff" ? "predictionDelta" : "predictionMax").M
+                  : pick.id === "embedding" || pick.id === "input"
+                    ? scaleM("embeddingRms").M
+                    : scaleM("blockDeltaRms").M;
+              const intensity = scaleIntensity(liveValue, M);
+              nodeColor = rgbHex(m.kind === "rms" && dataSide !== "diff" ? rmsRgb(intensity) : signedRgb(liveValue, intensity));
+            } else {
+              nodeColor = "#6b7280";
+            }
+          } else if (lod === 2 && stage !== undefined && node?.layer != null) {
+            liveValue = stageMeasureSide(snapA, snapB, node.layer, stage, attentionHead, dataSide, deltaAvailable);
+            if (liveValue != null) {
+              const M = stage === 7 ? scaleM("scoresRowRms").M : stage === 8 ? scaleM("probsRowMax").M : scaleM("stageRms", stage).M;
+              const intensity = scaleIntensity(liveValue, M);
+              nodeColor = rgbHex(dataSide === "diff" ? signedRgb(liveValue, intensity) : rmsRgb(intensity));
+            } else {
+              nodeColor = "#6b7280";
+            }
+          }
+        }
         return (
-          <group key={pick.id} position={pick.world} onClick={onPick(pick.id)}>
+          <group key={pick.id} position={pick.world} userData={{navPart:pick.id, liveValue}}>
             <mesh
               scale={sel ? 1.12 : 1}
               frustumCulled={false}
               renderOrder={1}
               castShadow={false}
-              raycast={detail && detail.mode !== "none" ? () => undefined : undefined}
+              userData={{ gcNav: { kind: "node", id: pick.id, layer: node?.layer, stage: node?.stage ?? globalStages[pick.id] }, liveValue }}
+
             >
               <boxGeometry args={[half[0] * 2, half[1] * 2, half[2] * 2]} />
               <meshBasicMaterial
-                color={solidColor(pick.id, stage, sel)}
+                color={nodeColor}
                 toneMapped={false}
                 fog={false}
                 transparent={!!detail && detail.mode !== "none"}
-                opacity={detail && detail.mode !== "none" ? 0.07 : 1}
+                opacity={detail && detail.mode !== "none" ? 0.07 : encodingDim ? 0.18 : 1}
                 depthWrite={!detail || detail.mode === "none"}
               />
             </mesh>
             <SolidLabel text={name} y={half[1] + 0.03} size={labelSize} />
           </group>
         );
-      })
-        : null}
-      {detail?.mode === "matrix" && layout.detailAnchor && matrixTensor?.viewA ? (
-        <TensorField
+      })}
+      {detail?.mode === "matrix" && layout.detailAnchor ? (
+        <group name="nav-tensor" userData={{owner:detail.ownerId,navPart:"tensor",navAnchor:layout.detailAnchor}}>{matrixTensor?.viewA && <TensorField
           position={layout.detailAnchor}
           values={matrixTensor.viewA.values}
           valuesB={matrixTensor.viewB?.values ?? null}
-          mode={dataSide === "B" ? "B" : dataSide === "diff" ? "diff" : "A"}
+          mode={detail.matrixSource==="weight"?"A":dataSide}
           rows={matrixTensor.viewA.rows}
           cols={matrixTensor.viewA.cols}
           inputValues={sideVectors?.input ?? null}
           outputValues={sideVectors?.output ?? null}
           pickedFlat={matrixPickedFlat}
+          linkMode={linkMode}
+          ownerLayer={detail.tensor?.layer}
+          ownerStage={detail.tensor?.stage}
+          ownerId={detail.ownerId}
           onPickCell={(_r, _c, flat) => onMatrixPick(flat)}
-        />
+        />}</group>
       ) : null}
-      {detail?.mode === "operation" && layout.detailAnchor && operationTrace ? (
-        <OperationField
+      {detail?.mode === "operation" && layout.detailAnchor ? (
+        <group name="nav-operation" userData={{owner:detail.ownerId,navPart:"operation",navAnchor:layout.detailAnchor}}>{operationTrace && Number.isFinite(operationTrace.resultValue) && <OperationField
           anchor={layout.detailAnchor}
           trace={operationTrace}
           termIndex={detail.termIndex}
           onPickTerm={onPickTerm}
-        />
+          fiberValues={fiberValuesB}
+        />}</group>
       ) : null}
       <ExplorerProbe
         lod={lod}
         expandedLayer={expandedLayer}
         layout={layout}
         activations={activations.length}
+        activationList={activations}
         dotSample={dotSample}
         dotRadius={getRenderSettings().nodes.radius}
+        live={{
+          encoding,
+          dataSide,
+          residualFibers: residualFibers.length,
+          scaleM: scaleM(lod <= 0 ? "blockDeltaRms" : lod === 1 ? "residualSigned" : "stageRms", 17).M,
+          frameHint: snapA?.position ?? snapB?.position ?? null,
+        }}
       />
     </group>
   );
 }
 
-const pickClock = { id: "", t: 0 };
+
 
 export function explorerCameraTarget(
   lod: ExplorerLod,

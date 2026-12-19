@@ -102,10 +102,11 @@ export function GlassPanels({
         if (xShiftForLayer) origin.x += xShiftForLayer(L);
         const q = panelQuaternion(L);
         return (
-          <group key={L} position={origin} quaternion={q}>
+          <group key={L} userData={{navPart:"panel/"+L,restX:origin.x}} position={origin} quaternion={q}>
             <mesh
               material={materials[L]}
               geometry={boxGeo}
+              userData={{ gcNav: { kind: "panel", id: `panel/${L}`, layer: L } }}
               scale={[
                 panels.width / REF_W,
                 panels.height / REF_H,

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CompareResponse, WorkerOut } from "./worker/types";
 import InferenceWorker from "./worker/inference.worker?worker";
+import { createTimelineController, type TimelineController } from "./generation/timelineController";
+import {
+  GenerationPromptControls,
+  GenerationTimeline,
+  type AppShellMode,
+} from "./generation/GenerationTimeline";
+import { useTimelineSnapshot } from "./generation/useTimelineController";
+import type { TimelineAction } from "./generation/timelineTypes";
 import {
   GlassScene,
   selectionSensitivity,
@@ -11,36 +19,39 @@ import {
 import { FiberBenchmarkScene } from "./scene/FiberBenchmarkScene";
 import { RenderDebugPanel } from "./render/DebugPanel";
 import { RenderStatsOverlay } from "./render/RenderStatsOverlay";
+import { NavigationDebugOverlay } from "./navigation/NavigationDebugOverlay";
+import { NavigationDiagnosticCanvas } from "./navigation/NavigationDiagnosticCanvas";
+import { installNavDiagnosticsWindowApi, navDiagnosticsStore } from "./navigation/navDiagnosticsStore";
+import { useNavDiagnosticsSettings } from "./navigation/useNavDiagnosticsSettings";
+import { NavigationCanvasRecorder } from "./navigation/NavigationCanvasRecorder";
+import { NavigationRecorderHud } from "./navigation/NavigationRecorderHud";
+import { buildSessionState } from "./navigation/navSessionState";
+import { renderSettingsStore } from "./render/renderSettingsStore";
 import { TokenStrip } from "./inspection/TokenStrip";
 import { useInspection } from "./inspection/useInspection";
-import { useOperationInspect } from "./inspection/useOperationInspect";
 import type { PositionSnapshot } from "./inspection/types";
-import { ComponentInspector } from "./inspection/ComponentInspector";
+import { createInspectionCoordinator, type InspectionCoordinator } from "./inspection/inspectionCoordinator";
+import { useInspectionStore } from "./inspection/useInspectionStore";
+import { sceneFromFrame } from "./inspection/frameScene";
+import { InspectionDataSource } from "./inspection/InspectionDataSource";
+import { VisualizationLegend } from "./inspection/VisualizationLegend";
+import { AttentionPresentation, attentionRowsFromSnapshots } from "./inspection/AttentionPresentation";
+import type { CompareBundle } from "./inspection/inspectionCoordinator";
+import { ComponentInspector, PinnedValueTable } from "./inspection/ComponentInspector";
 import { buildModelGraph, nodeById, type ModelNode } from "./inspection/modelGraph";
 import { ExplorerGraph, explorerBreadcrumbs } from "./scene/ExplorerGraph";
-import { navExpandNode } from "./scene/useExplorerNavigation";
+import type { SemanticCommand } from "./scene/NavigationRig";
+import { DifferenceInspector } from "./inspection/DifferenceInspector";
+import type { DiffHit, DiffMetric } from "./inspection/differences";
+
 import { explorerViewCamera } from "./scene/explorerZoom";
 import type { ExplorerDetailPath } from "./scene/explorerNavTypes";
-import {
-  GC_WEIGHT_W1,
-  GC_WEIGHT_W2,
-  GC_WEIGHT_W3,
-  GC_WEIGHT_WK,
-  GC_WEIGHT_WO,
-  GC_WEIGHT_WQ,
-  GC_WEIGHT_WV,
-} from "./inspection/types";
-
-const STAGE_WEIGHT_TILE: Record<number, { weightId: number; rows: number; cols: number }> = {
-  2: { weightId: GC_WEIGHT_WQ, rows: 64, cols: 64 },
-  3: { weightId: GC_WEIGHT_WK, rows: 32, cols: 64 },
-  4: { weightId: GC_WEIGHT_WV, rows: 32, cols: 64 },
-  10: { weightId: GC_WEIGHT_WO, rows: 64, cols: 64 },
-  13: { weightId: GC_WEIGHT_W1, rows: 172, cols: 64 },
-  14: { weightId: GC_WEIGHT_W3, rows: 172, cols: 64 },
-  16: { weightId: GC_WEIGHT_W2, rows: 64, cols: 172 },
-};
-
+import { globalStages, operationAddress, tensorPath, weightFor } from "./scene/navigationModel";
+import { traceAddress } from "./scene/navigationModel";
+import { activationSlice } from "./inspection/tensorResolver";
+import { softmaxDistribution as navDistribution } from "./inspection/distribution";
+import { probTrace } from "./inspection/operationTraceOps";
+const model = buildModelGraph();
 const DEFAULT_A = "Once upon a time there was a little dog.";
 const DEFAULT_B = "Once upon a time there was a little cat.";
 
@@ -70,6 +81,7 @@ function RankRow({
 }
 
 export function App() {
+  const navDiagSettings = useNavDiagnosticsSettings();
   const bench = useMemo(() => {
     const q = new URLSearchParams(window.location.search);
     const raw = q.get("bench");
@@ -89,7 +101,7 @@ export function App() {
   const [result, setResult] = useState<CompareResponse | null>(null);
   const [snapA, setSnapA] = useState<PositionSnapshot | null>(null);
   const [snapB, setSnapB] = useState<PositionSnapshot | null>(null);
-  const [explorerLod, setExplorerLod] = useState<0 | 1 | 2>(0);
+  const [explorerLod, setExplorerLod] = useState<0 | 1 | 2>(1);
   const [explorerBlock, setExplorerBlock] = useState<number | null>(null);
   const [explorerNodeId, setExplorerNodeId] = useState<string | null>(null);
   const [explorerHead, setExplorerHead] = useState(2);
@@ -102,16 +114,6 @@ export function App() {
   const [matrixWeightA, setMatrixWeightA] = useState<Float32Array | null>(null);
   const [matrixWeightB, setMatrixWeightB] = useState<Float32Array | null>(null);
   const [matrixWeightShape, setMatrixWeightShape] = useState<{ rows: number; cols: number } | null>(null);
-  const explorerNavStack = useRef<
-    {
-      lod: 0 | 1 | 2;
-      block: number | null;
-      nodeId: string | null;
-      head: number;
-      detail: ExplorerDetailPath | null;
-      camera: { position: [number, number, number]; target: [number, number, number] } | null;
-    }[]
-  >([]);
   const [viewMode, setViewMode] = useState<ViewMode>("fibers");
   const [dataSide, setDataSide] = useState<DataSide>("A");
   const [topK, setTopK] = useState(8);
@@ -123,7 +125,7 @@ export function App() {
   const [cameraReset, setCameraReset] = useState(0);
   const resetCamera = useCallback(() => {
     setCameraReset((c) => c + 1);
-    if (viewModeRef.current === "explorer") setExplorerFitToken((t) => t + 1);
+    setExplorerFitToken((t) => t + 1);
   }, []);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [fiberAnimate, setFiberAnimate] = useState(
@@ -135,98 +137,95 @@ export function App() {
   const runIdRef = useRef(0);
   const reqId = useRef(0);
   const workerRef = useRef<Worker | null>(null);
+  const workerListenersRef = useRef(new Set<(message: Record<string, unknown>) => void>());
+  const timelineRef = useRef<TimelineController | null>(null);
+  const coordinatorRef = useRef<InspectionCoordinator | null>(null);
+  const [timelineCtrl, setTimelineCtrl] = useState<TimelineController | null>(null);
+  const [inspectionCoord, setInspectionCoord] = useState<InspectionCoordinator | null>(null);
+  const timelineSnap = useTimelineSnapshot(timelineCtrl);
+  const inspectionState = useInspectionStore(inspectionCoord?.store ?? null);
+  const [shellMode, setShellMode] = useState<AppShellMode>("compare");
+  const compareBundleRef = useRef<CompareBundle | null>(null);
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
-
-  const explorerBack = useCallback(() => {
-    if (explorerDetail) {
-      const prev = explorerNavStack.current.pop();
-      setExplorerDetail(prev?.detail ?? null);
-      setMatrixPickedFlat(null);
-      if (prev?.camera) explorerViewCamera.restore = prev.camera;
-      setExplorerFitToken((t) => t + 1);
-      return;
+  const dispatchTimeline = useCallback((action: TimelineAction) => {
+    if (
+      action.type === "pause" ||
+      action.type === "previous" ||
+      action.type === "next" ||
+      action.type === "selectNode" ||
+      action.type === "beginScrub" ||
+      action.type === "updateScrub" ||
+      action.type === "endScrub" ||
+      action.type === "followLive"
+    ) {
+      coordinatorRef.current?.noteManualTime();
     }
-    const prev = explorerNavStack.current.pop();
-    if (!prev) {
-      setExplorerNodeId(null);
-      return;
-    }
-    setExplorerLod(prev.lod);
-    setExplorerBlock(prev.block);
-    setExplorerNodeId(prev.nodeId);
-    setExplorerHead(prev.head);
-    setExplorerDetail(prev.detail);
-    setMatrixPickedFlat(null);
-    setExplorerFitToken((t) => t + 1);
-  }, [explorerDetail]);
-
-  const onExplorerSelect = useCallback((node: ModelNode | null) => {
-    setExplorerNodeId(node?.id ?? null);
-    if (node?.layer !== undefined && node.stage === 8) setAttLayer(node.layer);
+    timelineRef.current?.dispatch(action);
   }, []);
-
-  const onExplorerExpand = useCallback(
-    (node: ModelNode) => {
-      explorerNavStack.current.push({
-        lod: explorerLod,
-        block: explorerBlock,
-        nodeId: explorerNodeId,
-        head: explorerHead,
-        detail: explorerDetail,
-        camera: explorerViewCamera.current,
-      });
-      const nav = navExpandNode(node, explorerLod);
-      setExplorerLod(nav.lod);
-      setExplorerBlock(nav.expandedBlock);
-      setExplorerNodeId(node.id);
-      if (node.layer !== undefined) setAttLayer(node.layer);
-      if (node.stage === 8) setExplorerHead(2);
-      setExplorerFitToken((t) => t + 1);
-    },
-    [explorerLod, explorerBlock, explorerNodeId, explorerHead, explorerDetail],
-  );
-
-  useEffect(() => {
-    if (viewMode === "explorer") setExplorerFitToken((t) => t + 1);
-  }, [explorerLod, explorerBlock, viewMode]);
 
   const explorerSelected = useMemo(() => {
     if (!explorerNodeId) return null;
     return nodeById(buildModelGraph(), explorerNodeId) ?? null;
   }, [explorerNodeId]);
 
-  const explorerCrumbs = useMemo(
-    () => explorerBreadcrumbs(explorerLod, explorerBlock, explorerNodeId, explorerDetail),
-    [explorerLod, explorerBlock, explorerNodeId, explorerDetail],
-  );
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      const typing = tag === "INPUT" || tag === "TEXTAREA";
-      if (e.key === "Escape") {
-        if (viewMode === "explorer") explorerBack();
-        else setSelection(null);
-      }
-      if (e.key === "F2") {
-        e.preventDefault();
-        setDebugOpen((v) => !v);
-      }
-      if (!typing && e.altKey && e.key === "ArrowLeft" && viewMode === "explorer") {
-        e.preventDefault();
-        explorerBack();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [viewMode, explorerBack]);
-
   useEffect(() => {
     const w = new InferenceWorker();
     workerRef.current = w;
+    const listeners = workerListenersRef.current;
+    listeners.clear();
+    const controller = createTimelineController(
+      {
+        post(message) {
+          w.postMessage(message);
+        },
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        now: () => performance.now(),
+        schedule(callback, delayMs) {
+          const id = window.setTimeout(callback, delayMs);
+          return () => window.clearTimeout(id);
+        },
+      },
+      { vocabSize: null },
+    );
+    controller.dispatch({ type: "editDraft", patch: { promptA: DEFAULT_A, promptB: DEFAULT_B } });
+    timelineRef.current = controller;
+    setTimelineCtrl(controller);
+    const coordinator = createInspectionCoordinator({
+      transport: {
+        post(message) {
+          w.postMessage(message);
+        },
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        now: () => performance.now(),
+        schedule(callback, delayMs) {
+          const id = window.setTimeout(callback, delayMs);
+          return () => window.clearTimeout(id);
+        },
+      },
+      timeline: controller,
+    });
+    coordinatorRef.current = coordinator;
+    setInspectionCoord(coordinator);
+    (window as unknown as { __gcInspection?: { getSnapshot: () => unknown; getStats: () => unknown } }).__gcInspection = {
+      getSnapshot: () => coordinator.store.getSnapshot(),
+      getStats: () => coordinator.getStats(),
+    };
+    (window as unknown as {
+      __gcTimeline?: { getSnapshot: () => unknown; listenerCount: () => number };
+    }).__gcTimeline = {
+      getSnapshot: () => controller.getSnapshot(),
+      listenerCount: () => listeners.size,
+    };
     w.onmessage = (ev: MessageEvent<WorkerOut>) => {
       const msg = ev.data;
+      for (const fn of listeners) fn(msg as unknown as Record<string, unknown>);
       if (msg.type === "ready") {
         setMaxSeq(msg.maxSeqLen);
         setLoading(false);
@@ -279,6 +278,24 @@ export function App() {
         setSnapA(msg.snapshotA ?? null);
         setSnapB(msg.snapshotB ?? null);
         (window as unknown as { __gcLast?: CompareResponse }).__gcLast = msg;
+        if (msg.sessionIdA != null && msg.sessionIdB != null && msg.a && msg.b) {
+          const bundle: CompareBundle = {
+            runId: msg.runId,
+            sessionIdA: msg.sessionIdA,
+            sessionIdB: msg.sessionIdB,
+            positionA: msg.positionA ?? msg.a.ids.length - 1,
+            positionB: msg.positionB ?? msg.b.ids.length - 1,
+            snapshotA: msg.snapshotA,
+            snapshotB: msg.snapshotB,
+            idsA: msg.a.ids,
+            idsB: msg.b.ids,
+            labelsA: msg.a.tokenLabels,
+            labelsB: msg.b.tokenLabels,
+          };
+          compareBundleRef.current = bundle;
+          coordinatorRef.current?.setMode("compare");
+          coordinatorRef.current?.setCompare(bundle);
+        }
         if (viewModeRef.current === "fibers" && msg.a && msg.b && workerRef.current) {
           const positionA = msg.positionA ?? msg.a.ids.length - 1;
           const positionB = msg.positionB ?? msg.b.ids.length - 1;
@@ -290,140 +307,317 @@ export function App() {
           });
         }
       }
+      if (msg.type === "analyzeDifferences") {
+        if (msg.requestId !== diffReq.current) return;
+        if (!msg.ok || !msg.report) {
+          setDiffStatus(msg.error ?? "Difference analysis failed");
+          setDiffHits([]);
+          return;
+        }
+        setDiffHits(msg.report.hits);
+        setDiffNext(msg.report.nextCursor);
+        setDiffStatus(
+          `${msg.report.hits.length} hits · compared ${msg.report.compared} · linear pairs ${msg.report.linearPairs}`,
+        );
+      }
     };
     w.postMessage({ type: "init", requestId: ++reqId.current });
-    return () => w.terminate();
+    return () => {
+      coordinator.dispose();
+      coordinatorRef.current = null;
+      setInspectionCoord(null);
+      controller.dispose();
+      timelineRef.current = null;
+      setTimelineCtrl(null);
+      delete (window as unknown as { __gcTimeline?: unknown }).__gcTimeline;
+      delete (window as unknown as { __gcInspection?: unknown }).__gcInspection;
+      listeners.clear();
+      w.terminate();
+    };
+  }, []);
+
+  useEffect(() => {
+    installNavDiagnosticsWindowApi();
   }, []);
 
   const { positionA, positionB, pickToken, resetPositions } = useInspection(result);
-  const runIdForInspect = result?.ok ? result.runId : 0;
-  const { trace: operationTrace, loading: operationLoading, error: operationError, explain: explainOperation, clear: clearOperationTrace } =
-    useOperationInspect(workerRef.current, runIdForInspect);
+  const generateLive = shellMode === "generate" && timelineSnap.phase !== "idle" && timelineSnap.runId != null;
+  const displayed = inspectionState.displayed;
+  const liveScene = sceneFromFrame(displayed);
+  const useLiveFrame = generateLive || (shellMode === "compare" && !!displayed?.A.snapshot);
+  const snapAView = useLiveFrame ? liveScene.snapA : snapA;
+  const snapBView = useLiveFrame ? liveScene.snapB : snapB;
+  const inspectPosA = useLiveFrame ? liveScene.positionA : positionA;
+  const inspectPosB = useLiveFrame ? liveScene.positionB : positionB;
   const [traceTermIndex, setTraceTermIndex] = useState<number | undefined>(undefined);
-
-  const explainPickedValue = useCallback(
-    (outputIndex: number, inputIndex?: number) => {
-      const node = explorerSelected;
-      if (!node || node.layer === undefined || node.stage === undefined || !result?.ok) return;
-      const sessionId = dataSide === "B" ? result.sessionIdB : result.sessionIdA;
-      if (sessionId == null) return;
-      const position = dataSide === "B" ? positionB : positionA;
-      explainOperation({
-        sessionId,
-        position,
-        layer: node.layer,
-        stage: node.stage,
-        outputIndex,
-        side: dataSide === "B" ? "B" : "A",
-      });
-      const spec = STAGE_WEIGHT_TILE[node.stage];
-      explorerNavStack.current.push({
-        lod: explorerLod,
-        block: explorerBlock,
-        nodeId: explorerNodeId,
-        head: explorerHead,
-        detail: explorerDetail,
-        camera: explorerViewCamera.current,
-      });
-      setExplorerDetail({
-        mode: "operation",
-        ownerId: node.id,
-        outputIndex,
-        termIndex: inputIndex,
-        tensor: { layer: node.layer, stage: node.stage, index: outputIndex },
-        rows: spec?.cols ?? 64,
-        cols: 1,
-      });
-      setTraceTermIndex(inputIndex);
-      setExplorerFitToken((t) => t + 1);
-    },
-    [explorerSelected, result, dataSide, positionA, positionB, explainOperation, explorerLod, explorerBlock, explorerNodeId, explorerHead, explorerDetail],
-  );
-
-  const openMatrixDetail = useCallback(() => {
-    const node = explorerSelected;
-    if (!node?.id || node.layer === undefined || node.stage === undefined) return;
-    explorerNavStack.current.push({
-      lod: explorerLod,
-      block: explorerBlock,
-      nodeId: explorerNodeId,
-      head: explorerHead,
-      detail: explorerDetail,
-      camera: explorerViewCamera.current,
-    });
-    const stage = node.stage;
-    const spec = STAGE_WEIGHT_TILE[stage];
-    setExplorerDetail({
-      mode: "matrix",
-      ownerId: node.id,
-      tensor: { layer: node.layer, stage },
-      attHead: explorerHead,
-      matrixSource: stage in STAGE_WEIGHT_TILE ? "weight" : "activation",
-      rows: spec?.rows ?? 64,
-      cols: spec?.cols ?? 64,
-    });
-    setMatrixPickedFlat(null);
-    setTraceTermIndex(undefined);
-    clearOperationTrace();
-    setExplorerFitToken((t) => t + 1);
-  }, [explorerSelected, explorerLod, explorerBlock, explorerNodeId, explorerHead, explorerDetail, clearOperationTrace]);
-
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffMetric, setDiffMetric] = useState<DiffMetric>("signFlip");
+  const [diffScope, setDiffScope] = useState<"model" | "block" | "component" | "tensor">("model");
+  const [diffRelative, setDiffRelative] = useState(false);
+  const [diffCursor, setDiffCursor] = useState(0);
+  const [diffNext, setDiffNext] = useState<number | undefined>();
+  const [linkMode, setLinkMode] = useState<"selected" | "row" | "column" | "filtered" | "all">("selected");
+  const [encoding, setEncoding] = useState<"structure" | "activations" | "weights">("structure");
+  const encodingTouched = useRef(false);
+  const [encodingNote, setEncodingNote] = useState("");
+  const [sceneOverlay, setSceneOverlay] = useState<"none" | "temporal">("none");
+  const [hideTree, setHideTree] = useState(false);
+  const [hideInspector, setHideInspector] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const layoutRevision = renderSettingsStore.layoutRevision;
   useEffect(() => {
-    setExplorerDetail(null);
-    setMatrixPickedFlat(null);
-    setMatrixWeightA(null);
-    setMatrixWeightB(null);
-    setMatrixWeightShape(null);
-  }, [result?.runId]);
+    const snapshot = () =>
+      buildSessionState({
+        viewMode,
+        explorerLod,
+        explorerBlock,
+        explorerNodeId,
+        explorerDetail,
+        focusMode,
+        hideTree,
+        hideInspector,
+        fitToken: explorerFitToken,
+        layoutRevision,
+        recordingName: navDiagnosticsStore.settings.recordingName,
+      });
+    navDiagnosticsStore.registerSessionProvider(snapshot);
+    navDiagnosticsStore.setLiveSessionState(snapshot());
+  }, [
+    viewMode,
+    explorerLod,
+    explorerBlock,
+    explorerNodeId,
+    explorerDetail,
+    focusMode,
+    hideTree,
+    hideInspector,
+    explorerFitToken,
+    layoutRevision,
+    navDiagSettings.recordingName,
+  ]);
+  const [diffRow, setDiffRow] = useState("");
+  const [diffCol, setDiffCol] = useState("");
+  const diffReq = useRef(0);
+  const [diffHits, setDiffHits] = useState<DiffHit[]>([]);
+  const [diffStatus, setDiffStatus] = useState("Open Differences to rank the current positions.");
 
-  useEffect(() => {
-    if (!explorerDetail?.tensor || explorerDetail.matrixSource !== "weight" || !workerRef.current || !result?.ok) {
-      setMatrixWeightA(null);
-      setMatrixWeightB(null);
-      setMatrixWeightShape(null);
+  useEffect(()=>{Object.assign(window,{__gcSelection:selection,__gcViewMode:viewMode,__gcLod:explorerLod,__gcNode:explorerNodeId,__gcCamera:()=>explorerViewCamera.current,__gcVisitCount:()=>history.current.past.length});},[selection,viewMode,explorerLod,explorerNodeId]);
+  const stage = explorerSelected?.stage ?? globalStages[explorerNodeId ?? ""];
+  const activePosition = dataSide==="B"?inspectPosB:inspectPosA;
+  const visiblePosition=dataSide==="diff"?Math.min(inspectPosA,inspectPosB):activePosition;
+  const activeSnap = dataSide==="B"?snapBView:snapAView;
+  const embeddingRow=(dataSide==="B"?snapBView:snapAView) ? (dataSide==="B"?displayed?.B.prefixIds:displayed?.A.prefixIds)?.[activePosition] ?? (dataSide==="B"?result?.b:result?.a)?.ids?.[activePosition] : (dataSide==="B"?result?.b:result?.a)?.ids?.[activePosition];
+  const pickedScalar=useMemo(()=>{
+    if(matrixPickedFlat==null||!explorerDetail?.tensor||explorerDetail.matrixSource==="weight")return null;
+    const {layer,stage}=explorerDetail.tensor;
+    const value=(snap:PositionSnapshot|null)=>{
+      const xs=snap&&activationSlice(snap,layer,stage);
+      if(!xs||matrixPickedFlat>=xs.length)return undefined;
+      if(snap&&[7,8].includes(stage)&&dataSide==="diff")return xs[Math.floor(matrixPickedFlat/(visiblePosition+1))*(snap.position+1)+matrixPickedFlat%(visiblePosition+1)];
+      return ["output/softmax","output/prediction"].includes(explorerDetail.ownerId)?navDistribution(xs).probs[matrixPickedFlat]:xs[matrixPickedFlat];
+    };
+    const a=value(snapAView),b=value(snapBView);
+
+    const x=dataSide==="A"?a:dataSide==="B"?b:a!=null&&b!=null?b-a:undefined;
+    return x?.toPrecision(6)??"N/A";
+  },[matrixPickedFlat,explorerDetail,dataSide,snapAView,snapBView,inspectPosA,inspectPosB]);
+  const operationTrace = useMemo(()=>{
+    if(explorerDetail?.mode!=="operation") return null;
+    if(["output/softmax","output/prediction"].includes(explorerDetail.ownerId) && activeSnap)
+      return probTrace(activeSnap,explorerDetail.outputIndex??0);
+    if (displayed?.detail.status === "ready") {
+      return dataSide === "B" ? displayed.detail.traceB : displayed.detail.traceA;
+    }
+    return displayed?.detail.status === "held" ? (dataSide === "B" ? displayed.detail.traceB : displayed.detail.traceA) : null;
+  },[explorerDetail,activeSnap,displayed,dataSide]);
+  const operationTraceB = displayed?.detail.traceB ?? null;
+  const operationLoading = inspectionState.pending && explorerDetail?.mode === "operation" && displayed?.detail.status !== "ready";
+  const operationError = displayed?.detail.status === "unavailable" ? displayed.detail.reason : inspectionState.error;
+
+  function snapshot() {
+    return {lod:explorerLod,block:explorerBlock,nodeId:explorerNodeId,head:explorerHead,detail:explorerDetail,
+      camera:explorerViewCamera.current,flat:matrixPickedFlat,mode:viewMode,selection,side:dataSide,
+      term:traceTermIndex,diffOpen,diffCursor,diffHits,diffNext,diffStatus,diffScope,diffMetric,diffRelative,diffRow,diffCol,
+      positionA,positionB,linkMode,encoding,scroll:document.querySelector(".gc-explorer-inspector-col")?.scrollTop??0};
+  }
+  type Visit = ReturnType<typeof snapshot>;
+  const history = useRef<{past:Visit[],future:Visit[]}>({past:[],future:[]});
+  function remember(){
+    const h=history.current;
+    h.past.push(snapshot());
+    if(h.past.length>32) h.past.shift();
+    h.future=[];
+  }
+  function restore(v:Visit){
+    setExplorerLod(v.lod);setExplorerBlock(v.block);setExplorerNodeId(v.nodeId);setExplorerHead(v.head);
+    setAttHead(v.head);setExplorerDetail(v.detail);setMatrixPickedFlat(v.flat);setTraceTermIndex(v.term);
+    setViewMode(v.mode);setSelection(v.selection);setDataSide(v.side);setLinkMode(v.linkMode);setEncoding(v.encoding);
+    setDiffOpen(v.diffOpen);setDiffCursor(v.diffCursor);setDiffHits(v.diffHits);setDiffNext(v.diffNext);
+    setDiffStatus(v.diffStatus);setDiffScope(v.diffScope);setDiffMetric(v.diffMetric);setDiffRelative(v.diffRelative);
+    setDiffRow(v.diffRow);setDiffCol(v.diffCol);
+    if(v.positionA!==positionA)pickToken("A",v.positionA);
+    if(v.positionB!==positionB)pickToken("B",v.positionB);
+    if(v.camera)explorerViewCamera.restore=v.camera;
+    setExplorerFitToken(t=>t+1);
+    requestAnimationFrame(()=>document.querySelector(".gc-explorer-inspector-col")?.scrollTo(0,v.scroll));
+  }
+  function visit(forward=false,reverse=false){
+    const {past,future}=history.current;
+    const frame=(forward?future:past).pop();
+    if(!frame)return;
+    if(!reverse)(forward?past:future).push(snapshot());
+    restore(frame);
+  }
+  function explorerBack(){visit();}
+  function onExplorerSelect(n:ModelNode|null){
+    setExplorerNodeId(n?.id??null);
+    if(n?.layer!=null)setAttLayer(n.layer);
+    if(n && n.kind!=="group"){
+      setViewMode("explorer");setDiffOpen(false);setSelection(null);
+      if(explorerDetail && explorerDetail.ownerId!==n.id){
+        setExplorerDetail(null);setMatrixPickedFlat(null);
+        setExplorerBlock(n.layer??null);setExplorerLod(n.layer==null?1:2);
+      }
+    }
+  }
+  function base(lod:0|1|2,block:number|null,id:string|null,save=true){
+    if(save)remember();
+    setExplorerLod(lod);setExplorerBlock(lod===2?block:null);setExplorerNodeId(id);
+    setExplorerDetail(null);setMatrixPickedFlat(null);setTraceTermIndex(undefined);
+    if(lod!==1){setViewMode("explorer");setSelection(null);}
+    if(block!=null)setAttLayer(block);
+    setDiffOpen(false);
+  }
+  function onExplorerExpand(n:ModelNode){
+    if(n.kind==="group"&&n.layer!=null)base(2,n.layer,n.id);
+    else openMatrixDetail(n);
+  }
+  function openMatrixDetail(n=explorerSelected){
+    if(!n)return;
+    const st=n.stage??globalStages[n.id];
+    if(st==null)return;
+    const d=tensorPath(n.id,n.layer??-1,st,visiblePosition);
+    if(d.matrixSource!=="weight"&&!activeSnap && !generateLive){onExplorerSelect(n);return;}
+    remember();
+    base(n.layer==null?1:2,n.layer??null,n.id,false);
+    setViewMode("explorer");setExplorerDetail(d);
+  }
+  function explainPickedValue(outputIndex:number,inputIndex?:number,owner=explorerSelected){
+    if(!owner||(!result?.ok && !generateLive && !displayed?.A.snapshot))return;
+    const st=owner.stage??globalStages[owner.id];
+    if(st==null)return;
+    const matrix=tensorPath(owner.id,owner.layer??-1,st,visiblePosition);
+    remember();
+    setViewMode("explorer");setDiffOpen(false);setExplorerNodeId(owner.id);
+    setExplorerDetail({...matrix,mode:"operation",outputIndex,termIndex:inputIndex,
+      rows:matrix.matrixSource==="weight"?matrix.cols:st===9?activePosition+1:st===8?activePosition+1:st===7?8:64,cols:1});
+    setTraceTermIndex(inputIndex);
+  }
+  function up(){
+    if(!explorerDetail&&explorerLod===0)return;
+    const owner=explorerDetail?.ownerId;
+    const target=explorerDetail?.mode==="operation"?3:explorerDetail?explorerLod:explorerLod-1;
+    const prior=history.current.past.slice().reverse().find(v=>{
+      if(target===3)return v.detail?.mode==="matrix"&&v.detail.ownerId===owner;
+      return !v.detail && v.lod===target && (target!==2||v.block===explorerBlock);
+    });
+    remember();
+    if(prior?.camera)explorerViewCamera.restore=prior.camera;
+    if(target===3 && explorerDetail?.tensor){
+      setExplorerDetail(tensorPath(owner!,explorerDetail.tensor.layer,explorerDetail.tensor.stage,visiblePosition));
+      setTraceTermIndex(undefined);
+    }else{
+      base(target as 0|1|2,target===2?explorerBlock:null,owner??(explorerBlock!=null?"block/"+explorerBlock:null),false);
+      if(target===1&&prior){setViewMode(prior.mode);setSelection(prior.selection);}
+    }
+  }
+  function onSemantic(cmd:SemanticCommand){
+    switch(cmd.type){
+      case "select":onExplorerSelect(nodeById(model,cmd.id)??null);break;
+      case "enter":base(cmd.level,cmd.layer,cmd.id);break;
+      case "matrix":openMatrixDetail(nodeById(model,cmd.ownerId));break;
+      case "operation":{
+        if(!explorerDetail)return;
+        const a=operationAddress(explorerDetail,cmd.row,cmd.col);
+        if(!a)return;
+        if(cmd.ownerId==="embedding/table"&&cmd.row!==embeddingRow){
+          setEncodingNote("Only row "+embeddingRow+" is gathered for the current token.");return;
+        }
+        setMatrixPickedFlat(cmd.row*explorerDetail.cols!+cmd.col);
+        const i=[7,8].includes(explorerDetail.tensor!.stage)?cmd.row*(activePosition+1)+cmd.col:a.index;
+        explainPickedValue(i,a.term,nodeById(model,cmd.ownerId));break;
+      }
+      case "up":up();break;
+      case "reverse":visit(false,true);break;
+      case "back":visit();break;
+      case "forward":visit(true);break;
+      case "home":base(0,null,null);resetCamera();break;
+    }
+  }
+  const explorerCrumbs=explorerBreadcrumbs(explorerLod,explorerBlock,explorerNodeId,explorerDetail);
+  const navRef=useRef(onSemantic);navRef.current=onSemantic;
+  useEffect(()=>{
+    function key(e:KeyboardEvent){
+      if(e.key==="F2"){e.preventDefault();setDebugOpen(v=>!v);return;}
+      if((e.target as HTMLElement)?.closest("input,textarea,select,[contenteditable=true]"))return;
+      if ((e.target as HTMLElement | null)?.closest?.(".gt-sampler-pop, .gc-gen-timeline, input, textarea, select")) return;
+      const type=e.key==="Escape"?"up":e.key==="Home"?"home":e.altKey&&e.key==="ArrowLeft"?"back":e.altKey&&e.key==="ArrowRight"?"forward":null;
+      if(type){e.preventDefault();navRef.current({type});}
+    }
+    window.addEventListener("keydown",key);
+    return ()=>window.removeEventListener("keydown",key);
+  },[]);
+  useEffect(()=>{
+    history.current={past:[],future:[]};
+  },[result?.runId, timelineSnap.runId]);
+  const op=explorerDetail?.mode==="operation"?explorerDetail:null;
+  useEffect(()=>{
+    if(!op?.tensor||op.outputIndex==null){
+      coordinatorRef.current?.setDetail(null);
       return;
     }
-    const spec = STAGE_WEIGHT_TILE[explorerDetail.tensor.stage];
-    if (!spec) return;
-    const w = workerRef.current;
-  const layer = explorerDetail.tensor.layer;
-  const loadSide = (sessionId: number | null | undefined, runId: number, setValues: (v: Float32Array | null) => void) => {
-      if (sessionId == null) {
-        setValues(null);
-        return;
-      }
-      const requestId = ++reqId.current;
-      const onMsg = (ev: MessageEvent<WorkerOut>) => {
-        const m = ev.data;
-        if (m.type !== "inspectTensor" || m.requestId !== requestId) return;
-        w.removeEventListener("message", onMsg);
-        if (m.ok && m.data) setValues(m.data);
-        else setValues(null);
-      };
-      w.addEventListener("message", onMsg);
-      w.postMessage({
-        type: "inspectTensor",
-        requestId,
-        runId,
-        revision: 0,
-        sessionId,
-        position: 0,
-        queryPosition: 0,
-        weightId: spec.weightId,
-        layer,
-        r0: 0,
-        r1: spec.rows,
-        c0: 0,
-        c1: spec.cols,
-      });
+    if(["output/softmax","output/prediction"].includes(op.ownerId))return;
+    const {stage,layer}=op.tensor;
+    const addr = traceAddress(op.ownerId,layer,stage,op.outputIndex);
+    coordinatorRef.current?.setDetail({
+      layer: addr.layer,
+      stage: addr.stage,
+      outputIndex: addr.outputIndex,
+      lod: 4,
+    });
+  },[op?.ownerId,op?.outputIndex,op?.tensor?.layer,op?.tensor?.stage]);
+  useEffect(() => {
+    if (shellMode !== "compare") return;
+    coordinatorRef.current?.setComparePositions(positionA, positionB);
+  }, [positionA, positionB, shellMode]);
+  useEffect(() => {
+    if (!generateLive) return;
+    coordinatorRef.current?.setMode("generate");
+  }, [generateLive]);
+  const weightOwner=explorerDetail?.matrixSource==="weight"?explorerDetail.ownerId:null;
+  useEffect(()=>{
+    setMatrixWeightA(null);setMatrixWeightB(null);setMatrixWeightShape(null);
+    const worker=workerRef.current;
+    if(!weightOwner||!explorerDetail?.tensor||!worker||loading)return;
+    const spec=weightFor(weightOwner,explorerDetail.tensor.stage);
+    if(!spec)return;
+    const requestId=++reqId.current;
+    const listener=(e:MessageEvent<WorkerOut>)=>{
+      const m=e.data;
+      if(m.type!=="inspectTensor"||m.requestId!==requestId)return;
+      worker.removeEventListener("message",listener);
+      if(m.ok&&m.data){
+        setMatrixWeightA(m.data);setMatrixWeightB(m.data);setMatrixWeightShape({rows:spec.rows,cols:spec.cols});
+      }else setError(m.error??"Weight unavailable");
     };
-    setMatrixWeightShape({ rows: spec.rows, cols: spec.cols });
-    loadSide(result.sessionIdA, result.runId, setMatrixWeightA);
-    loadSide(result.sessionIdB, result.runId, setMatrixWeightB);
-  }, [explorerDetail, result?.ok, result?.runId, result?.sessionIdA, result?.sessionIdB]);
+    worker.addEventListener("message",listener);
+    worker.postMessage({type:"inspectTensor",requestId,runId:runIdRef.current,revision:requestId,
+      weightId:spec.weightId,layer:Math.max(0,explorerDetail.tensor.layer),r0:0,r1:spec.rows,c0:0,c1:spec.cols});
+    return ()=>worker.removeEventListener("message",listener);
+  },[weightOwner,loading]);
 
   useEffect(() => {
-    if (!result?.ok || !workerRef.current || result.sessionIdA == null) return;
+    if (shellMode !== "compare" || !result?.ok || !workerRef.current || result.sessionIdA == null) return;
     const w = workerRef.current;
     const requestId = ++reqId.current;
     const onMsg = (ev: MessageEvent<WorkerOut>) => {
@@ -440,10 +634,10 @@ export function App() {
       sessionId: result.sessionIdA,
       position: positionA,
     });
-  }, [positionA, result?.ok, result?.runId, result?.sessionIdA]);
+  }, [positionA, result?.ok, result?.runId, result?.sessionIdA, shellMode]);
 
   useEffect(() => {
-    if (!result?.ok || !workerRef.current || result.sessionIdB == null) return;
+    if (shellMode !== "compare" || !result?.ok || !workerRef.current || result.sessionIdB == null) return;
     const w = workerRef.current;
     const requestId = ++reqId.current;
     const onMsg = (ev: MessageEvent<WorkerOut>) => {
@@ -460,7 +654,7 @@ export function App() {
       sessionId: result.sessionIdB,
       position: positionB,
     });
-  }, [positionB, result?.ok, result?.runId, result?.sessionIdB]);
+  }, [positionB, result?.ok, result?.runId, result?.sessionIdB, shellMode]);
 
   useEffect(() => {
     const w = workerRef.current;
@@ -598,6 +792,39 @@ export function App() {
           if (!m.report && m.error) throw new Error(m.error);
           return m.report!;
         }),
+      analyzeDifferences: (p: {
+        sessionA: number;
+        sessionB: number;
+        positionA: number;
+        positionB: number;
+        layer?: number;
+        stage?: number;
+        metrics: DiffMetric[];
+        filters?: { row?: number; col?: number; minAbs?: number; signOnly?: boolean };
+        limit?: number;
+        runId?: number;
+      }) =>
+        post(
+          {
+            type: "analyzeDifferences",
+            requestId: 0,
+            runId: p.runId ?? result?.runId ?? 0,
+            sessionA: p.sessionA,
+            sessionB: p.sessionB,
+            positionA: p.positionA,
+            positionB: p.positionB,
+            layer: p.layer,
+            stage: p.stage,
+            metrics: p.metrics,
+            filters: p.filters,
+            limit: p.limit,
+          },
+          "analyzeDifferences",
+        ).then((m) => {
+          if (m.type !== "analyzeDifferences") throw new Error("unexpected worker response");
+          if (!m.ok || !m.report) throw new Error(m.error ?? "analyzeDifferences failed");
+          return m.report;
+        }),
     };
     return () => {
       delete (window as unknown as { __gcInspectHarness?: unknown }).__gcInspectHarness;
@@ -605,21 +832,27 @@ export function App() {
   }, [result?.runId]);
 
   const pair = useMemo(() => {
+    if (generateLive) {
+      if (!liveScene.sideA && !liveScene.sideB) return null;
+      return { a: liveScene.sideA, b: liveScene.sideB };
+    }
+    if (useLiveFrame && liveScene.sideA && liveScene.sideB) return { a: liveScene.sideA, b: liveScene.sideB };
     if (!result?.ok || !result.a || !result.b) return null;
     return { a: result.a, b: result.b };
-  }, [result]);
+  }, [generateLive, useLiveFrame, liveScene.sideA, liveScene.sideB, result]);
 
   const sensView = useMemo(() => {
-    if (!pair) return null;
-    if (dataSide === "A") return pair.a.sensitivity;
-    if (dataSide === "B") return pair.b.sensitivity;
+    if (!pair || generateLive) return null;
+    if (dataSide === "A") return pair.a?.sensitivity ?? null;
+    if (dataSide === "B") return pair.b?.sensitivity ?? null;
+    if (!pair.a?.sensitivity || !pair.b?.sensitivity) return null;
     const d = new Float32Array(pair.a.sensitivity.length);
     for (let i = 0; i < d.length; i++) d[i] = pair.b.sensitivity[i] - pair.a.sensitivity[i];
     return d;
-  }, [pair, dataSide]);
+  }, [pair, dataSide, generateLive]);
 
   const selDetail = useMemo(() => {
-    if (!pair || !selection || !sensView) return null;
+    if (!pair || !selection || !sensView || !pair.a || !pair.b) return null;
     const { incoming, outgoing } = selectionSensitivity(sensView, selection);
     const la = selection.layer;
     const d = selection.dim;
@@ -628,7 +861,33 @@ export function App() {
     return { incoming, outgoing, xA, xB, dx: xB - xA };
   }, [pair, selection, sensView]);
 
+  useEffect(() => {
+    timelineCtrl?.dispatch({ type: "editDraft", patch: { promptA, promptB } });
+  }, [promptA, promptB, timelineCtrl]);
+
+  const requestShellMode = useCallback(
+    (next: AppShellMode) => {
+      if (next === shellMode) return;
+      const snap = timelineRef.current?.getSnapshot();
+      const hasHistory = !!snap && snap.phase !== "idle" && snap.runId != null;
+      if (hasHistory) {
+        const ok = window.confirm("Switching modes will discard the current generation history. Continue?");
+        if (!ok) return;
+        timelineRef.current?.dispatch({ type: "cancel" });
+      }
+      if (next === "compare") {
+        coordinatorRef.current?.setMode("compare");
+        if (compareBundleRef.current) coordinatorRef.current?.setCompare(compareBundleRef.current);
+        if (!encodingTouched.current) setEncoding("structure");
+      }
+      if (next === "generate" && !encodingTouched.current) setEncoding("activations");
+      setShellMode(next);
+    },
+    [shellMode],
+  );
+
   const runCompare = useCallback(() => {
+    if (shellMode !== "compare") return;
     if (!workerRef.current) return;
     setRunning(true);
     setError(null);
@@ -641,28 +900,91 @@ export function App() {
       promptA,
       promptB,
     });
-  }, [promptA, promptB]);
+  }, [promptA, promptB, shellMode]);
+
+  const refreshDiff = useCallback(
+    (metric: DiffMetric = diffMetric, rowText = diffRow, colText = diffCol, cursor = diffCursor) => {
+      if (generateLive || inspectionState.computeBlocked) {
+        setDiffStatus("Differences are available only for a matching paused comparison.");
+        setDiffHits([]);
+        return;
+      }
+      if (!workerRef.current || !result?.ok || result.sessionIdA == null || result.sessionIdB == null) {
+        setDiffStatus("Run a comparison first.");
+        return;
+      }
+      const rowSet = rowText.trim() !== "" && Number.isFinite(Number(rowText));
+      const colSet = colText.trim() !== "" && Number.isFinite(Number(colText));
+      const requestId = ++reqId.current;
+      diffReq.current = requestId;
+      const scopeLayer = explorerSelected?.layer;
+      const scopeStage = explorerSelected?.stage;
+      const layer =
+        diffScope === "model" ? undefined : diffScope === "block" ? (explorerBlock ?? scopeLayer) : scopeLayer;
+      const stage = diffScope === "component" || diffScope === "tensor" ? scopeStage : undefined;
+      setDiffOpen(true);
+      setDiffStatus("Ranking…");
+      workerRef.current.postMessage({
+        type: "analyzeDifferences",
+        requestId,
+        runId: result.runId,
+        sessionA: result.sessionIdA,
+        sessionB: result.sessionIdB,
+        positionA,
+        positionB,
+        layer,
+        stage,
+        metrics: [metric],
+        filters: {
+          col: colSet ? Number(colText) : undefined,
+          row: metric === "contribution" && rowSet ? Number(rowText) : undefined,
+          relative: diffRelative,
+        },
+        limit: 50,
+        cursor,
+      });
+    },
+    [diffCol, diffCursor, diffMetric, diffRelative, diffRow, diffScope, explorerBlock, explorerSelected, positionA, positionB, result],
+  );
+
+  function openDiffHit(hit:DiffHit){
+    const t=hit.target;
+    remember();setViewMode("explorer");setDiffOpen(true);setExplorerDetail(null);
+    setMatrixPickedFlat(null);setTraceTermIndex(undefined);
+    const residual=hit.metric==="activation"&&t.stage===17;
+    setExplorerBlock(!residual&&t.layer>=0?t.layer:null);
+    setExplorerLod(!residual&&t.layer>=0?2:1);
+    const id=hit.metric==="probability"?"output/softmax":residual?"block/"+t.layer:t.ownerId;
+    setExplorerNodeId(id);
+    setSelection(residual&&t.flat!=null?{layer:t.layer,dim:t.flat}:null);
+    if(t.head!=null){setExplorerHead(t.head);setAttHead(t.head);setAttLayer(t.layer);}
+    if(["logit","probability","contribution"].includes(hit.metric)&&t.outputIndex!=null){
+      const tensor=tensorPath(id,t.layer,t.layer<0?19:t.stage,activePosition);
+      setExplorerDetail({...tensor,mode:"operation",outputIndex:t.outputIndex,termIndex:t.termIndex,rows:tensor.cols,cols:1});
+      setTraceTermIndex(t.termIndex);
+      if(t.termIndex!=null)setMatrixPickedFlat(t.outputIndex*tensor.cols!+t.termIndex);
+    }
+    setExplorerFitToken(x=>x+1);
+  }
 
   useEffect(() => {
-    if (viewMode !== "fibers" || !result?.ok || !result.a || !result.b || !workerRef.current) return;
+    if (!result?.ok || !result.a || !result.b) return;
     const baseA = result.positionA ?? result.a.ids.length - 1;
     const baseB = result.positionB ?? result.b.ids.length - 1;
     if (positionA === baseA && positionB === baseB) return;
-    const t = setTimeout(() => {
-      setResult((p) => (p ? { ...p, sensitivityReady: false } : p));
-      workerRef.current?.postMessage({
-        type: "computeFibers",
-        runId: result.runId,
-        positionA,
-        positionB,
-      });
-    }, 150);
-    return () => clearTimeout(t);
-  }, [positionA, positionB, viewMode, result?.ok, result?.runId, result?.positionA, result?.positionB, result?.a, result?.b]);
+    setResult((p) => (p && p.sensitivityReady ? { ...p, sensitivityReady: false } : p));
+  }, [positionA, positionB, result?.ok, result?.runId, result?.positionA, result?.positionB, result?.a, result?.b, result?.sensitivityReady]);
 
   const reset = useCallback(() => {
     setPromptA(DEFAULT_A);
     setPromptB(DEFAULT_B);
+    if (shellMode === "generate") {
+      timelineRef.current?.dispatch({
+        type: "editDraft",
+        patch: { promptA: DEFAULT_A, promptB: DEFAULT_B },
+      });
+      return;
+    }
     setResult(null);
     setError(null);
     setSelection(null);
@@ -670,7 +992,7 @@ export function App() {
     setAttHead(2);
     setAttLayer(4);
     setCameraReset((x) => x + 1);
-  }, [resetPositions]);
+  }, [resetPositions, shellMode]);
 
   if (bench) {
     return (
@@ -686,10 +1008,16 @@ export function App() {
   const outMax = selDetail
     ? Math.max(...selDetail.outgoing.slice(0, 8).map((e) => Math.abs(e.s)), 1e-8)
     : 1;
+  const attentionRows = useMemo(
+    () => attentionRowsFromSnapshots(snapAView, snapBView, inspectPosA, inspectPosB, attLayer, attHead),
+    [snapAView, snapBView, inspectPosA, inspectPosB, attLayer, attHead],
+  );
+  const explorerEffectiveLod =
+    explorerDetail?.mode === "operation" ? 4 : explorerDetail?.mode === "matrix" ? 3 : explorerLod;
 
   return (
     <>
-    <div className="gc-shell">
+    <div className={`gc-shell${focusMode ? " focus-mode" : ""}`}>
       <header className="gc-header">
         <div className="gc-brand">
           <span className="gc-logo" aria-hidden />
@@ -699,7 +1027,12 @@ export function App() {
           <button
             type="button"
             className={viewMode === "fibers" ? "active" : ""}
-            onClick={() => setViewMode("fibers")}
+            onClick={() => {
+              setViewMode("fibers");
+              if (explorerLod !== 1 || explorerDetail) {
+                base(1,null,null);
+              }
+            }}
           >
             Fibers
           </button>
@@ -717,6 +1050,13 @@ export function App() {
           >
             Explorer
           </button>
+          <button type="button" title="Previous view" onClick={explorerBack}>←</button>
+          <button type="button" title="Next view" onClick={()=>visit(true)}>→</button>
+          <button type="button" title="Parent" onClick={up}>↑</button>
+          <button type="button" title="Whole model" onClick={()=>onSemantic({type:"home"})}>Home</button>
+          <button type="button" data-testid="toggle-tree" onClick={() => setHideTree((v) => !v)}>Tree</button>
+          <button type="button" data-testid="toggle-inspector" onClick={() => setHideInspector((v) => !v)}>Inspector</button>
+          <button type="button" data-testid="focus-mode" onClick={() => setFocusMode((v) => !v)}>Focus</button>
         </nav>
         <span className="gc-status">
           <span className="gc-dot" />
@@ -724,7 +1064,7 @@ export function App() {
         </span>
       </header>
 
-      <div className="gc-prompt-bar">
+      <div className={`gc-prompt-bar${shellMode === "generate" ? " gc-prompt-bar-gen" : ""}`}>
         <div className="gc-prompt gc-prompt-a">
           <input
             id="prompt-a"
@@ -744,16 +1084,53 @@ export function App() {
           />
         </div>
         <div className="gc-prompt-actions">
-          <button type="button" className="primary" disabled={loading || running} onClick={runCompare}>
-            {running ? "Running…" : "Run"}
-          </button>
-          <button type="button" disabled={running} onClick={() => { setPromptA(promptB); setPromptB(promptA); }}>
+          <div className="gt-mode-switch gt-mode-switch-inline" role="tablist" aria-label="Prompt mode">
+            <button
+              type="button"
+              role="tab"
+              data-testid="mode-compare"
+              aria-selected={shellMode === "compare"}
+              className={shellMode === "compare" ? "on" : ""}
+              onClick={() => requestShellMode("compare")}
+            >
+              Compare
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="mode-generate"
+              aria-selected={shellMode === "generate"}
+              className={shellMode === "generate" ? "on" : ""}
+              onClick={() => requestShellMode("generate")}
+            >
+              Generate
+            </button>
+          </div>
+          {shellMode === "generate" ? (
+            <GenerationPromptControls
+              snapshot={timelineSnap}
+              dispatch={dispatchTimeline}
+              generateDisabled={loading}
+            />
+          ) : (
+            <button type="button" className="primary" disabled={loading || running} onClick={runCompare}>
+              {running ? "Running…" : "Run"}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={shellMode === "compare" && running}
+            onClick={() => {
+              setPromptA(promptB);
+              setPromptB(promptA);
+            }}
+          >
             Swap
           </button>
-          <button type="button" disabled={running} onClick={reset}>
+          <button type="button" disabled={shellMode === "compare" && running} onClick={reset}>
             Reset
           </button>
-          {running ? (
+          {shellMode === "compare" && running ? (
             <button type="button" onClick={() => workerRef.current?.postMessage({ type: "cancel", runId: runIdRef.current })}>
               Cancel
             </button>
@@ -761,54 +1138,116 @@ export function App() {
         </div>
       </div>
 
-      <div className="gc-subhead">
-        {pair ? (
-          <div className="gc-token-bars">
-            <TokenStrip
-              side="A"
-              labels={pair.a.tokenLabels}
-              ids={pair.a.ids}
-              position={positionA}
-              onPick={(i) => pickToken("A", i)}
+      <div className={`gc-subhead${shellMode === "generate" ? " gc-gen-subhead-wrap" : ""}`}>
+        {shellMode === "generate" ? (
+          <>
+            {loading ? <p className="gc-progress">Loading WASM…</p> : null}
+            <GenerationTimeline
+              snapshot={timelineSnap}
+              dispatch={dispatchTimeline}
+              showToolbar={false}
+              forceCompact={focusMode}
             />
-            <TokenStrip
-              side="B"
-              labels={pair.b.tokenLabels}
-              ids={pair.b.ids}
-              position={positionB}
-              onPick={(i) => pickToken("B", i)}
-            />
-          </div>
-        ) : null}
-        {progress ? <p className="gc-progress">{progress}</p> : null}
-        {error ? <p className="gc-error">{error}</p> : null}
-        {loading ? <p className="gc-progress">Loading WASM…</p> : null}
+          </>
+        ) : (
+          <>
+            {pair?.a && pair?.b ? (
+              <div className="gc-token-bars">
+                <TokenStrip
+                  side="A"
+                  labels={pair.a.tokenLabels}
+                  ids={pair.a.ids}
+                  position={positionA}
+                  onPick={(i) => pickToken("A", i)}
+                />
+                <TokenStrip
+                  side="B"
+                  labels={pair.b.tokenLabels}
+                  ids={pair.b.ids}
+                  position={positionB}
+                  onPick={(i) => pickToken("B", i)}
+                />
+              </div>
+            ) : null}
+            {progress ? <p className="gc-progress">{progress}</p> : null}
+            {error ? <p className="gc-error">{error}</p> : null}
+            {loading ? <p className="gc-progress">Loading WASM…</p> : null}
+          </>
+        )}
       </div>
 
-      <main className={`gc-main${viewMode === "explorer" ? " gc-main-explorer" : ""}`}>
-        {viewMode === "explorer" ? (
-          <div className="gc-explorer-shell">
+      <main className="gc-main gc-main-explorer">
+          <div className={`gc-explorer-shell${hideTree || focusMode ? " hide-tree" : ""}${hideInspector || focusMode ? " hide-inspector" : ""}`} data-testid="unified-shell">
             <aside className="gc-explorer-nav-col" aria-label="Explorer tree">
               <ExplorerGraph
                 lod={explorerLod}
                 expandedBlock={explorerBlock}
                 selectedNodeId={explorerNodeId}
                 breadcrumbs={explorerCrumbs}
-                onLodChange={setExplorerLod}
+                onLodChange={(l)=>base(l,l===2?explorerBlock:null,l===2?explorerNodeId:null)}
+                onCrumb={(level)=>{if(level===0)base(0,null,null);else if(level===1)base(1,null,null);else if(level===2&&explorerBlock!=null)base(2,explorerBlock,"block/"+explorerBlock);else if(level===3&&op)up();}}
                 onExpandedBlockChange={setExplorerBlock}
                 onSelectNode={(n) => {
                   onExplorerSelect(n);
                 }}
                 onExpandNode={onExplorerExpand}
                 onBack={explorerBack}
+                effectiveLod={explorerDetail?.mode === "operation" ? 4 : explorerDetail?.mode === "matrix" ? 3 : explorerLod}
+                onOpenMatrix={() => openMatrixDetail()}
+                onOpenOperation={() => {
+                  if(explorerDetail?.mode==="matrix"&&matrixPickedFlat!=null){
+                    const cols=explorerDetail.cols!;
+                    onSemantic({type:"operation",ownerId:explorerDetail.ownerId,row:Math.floor(matrixPickedFlat/cols),col:matrixPickedFlat%cols});
+                  }else setEncodingNote("Select a value first.");
+                }}
+                onDifferences={() => refreshDiff()}
+                encoding={encoding}
+                encodingNote={encodingNote}
+                onEncoding={(next) => {
+                  const level = explorerEffectiveLod;
+                  if (next === "weights" && level < 2) {
+                    setEncodingNote("Weights start at LOD2. The level stays unchanged.");
+                    return;
+                  }
+                  encodingTouched.current = true;
+                  setEncoding(next);
+                  setEncodingNote("");
+                }}
+                sceneOverlay={sceneOverlay}
+                onSceneOverlay={setSceneOverlay}
               />
             </aside>
             <section className="scene-stage" aria-label="Explorer 3D">
+              {shellMode === "generate" ? (
+                <InspectionDataSource
+                  surface="scene"
+                  shellMode={shellMode}
+                  generateLive={generateLive}
+                  hasCompare={!!result?.ok}
+                  state={inspectionState}
+                />
+              ) : null}
+              {viewMode === "explorer" ? (
+                <VisualizationLegend
+                  encoding={encoding}
+                  dataSide={dataSide}
+                  overlay={sceneOverlay}
+                  deltaAvailable={displayed?.deltaAvailable ?? false}
+                  lod={explorerEffectiveLod}
+                  overflow={false}
+                />
+              ) : null}
+              {(hideInspector || focusMode) && explorerDetail ? (
+                <div className="gc-focus-card" data-testid="focus-card">
+                  {explorerDetail.ownerId} · {explorerDetail.mode}
+                  {explorerDetail.outputIndex != null ? ` [${explorerDetail.outputIndex}${explorerDetail.termIndex != null ? "," + explorerDetail.termIndex : ""}]` : ""}
+                </div>
+              ) : null}
               <GlassScene
                 sideA={pair?.a ?? null}
                 sideB={pair?.b ?? null}
                 dataSide={dataSide}
-                viewMode="fibers"
+                viewMode={viewMode}
                 explorer={{
                   lod: explorerLod,
                   expandedLayer: explorerBlock,
@@ -819,10 +1258,12 @@ export function App() {
                   fitToken: explorerFitToken,
                   detail: explorerDetail,
                   operationTrace,
-                  snapA,
-                  snapB,
-                  inspectPositionA: positionA,
-                  inspectPositionB: positionB,
+                  operationTraceB,
+                  snapA: snapAView,
+                  snapB: snapBView,
+                  embeddingRow,
+                  inspectPositionA: inspectPosA,
+                  inspectPositionB: inspectPosB,
                   matrixPickedFlat,
                   onMatrixPick: (flat) => {
                     setMatrixPickedFlat(flat);
@@ -834,31 +1275,222 @@ export function App() {
                   matrixWeightA,
                   matrixWeightB,
                   matrixWeightShape,
+                  linkMode,
+                  encoding,
+                  deltaAvailable: displayed?.deltaAvailable ?? false,
                 }}
+                onSemantic={onSemantic}
                 attentionLayer={attLayer}
                 attentionHead={explorerHead}
-                selection={null}
-                onSelect={() => {}}
+                selection={selection}
+                onSelect={(sel) => {
+                  setSelection(sel);
+                  if (sel) setExplorerNodeId(`block/${sel.layer}`);
+                }}
                 topK={topK}
                 adjacentOnly={adjacentOnly}
                 minAbs={minAbs}
-                fiberAnimate={false}
+                fiberAnimate={fiberAnimate}
                 cameraResetToken={cameraReset}
               />
+              {(focusMode||hideInspector)&&explorerSelected&&<div className="nav-card">
+                {explorerSelected.label} {explorerDetail?.mode==="operation"?("["+explorerDetail.outputIndex+"] · term "+(traceTermIndex??"—")):matrixPickedFlat!=null&&explorerDetail?("["+Math.floor(matrixPickedFlat/explorerDetail.cols!)+", "+matrixPickedFlat%explorerDetail.cols!+"]"):""}
+                {!result?.ok && shellMode === "compare" && <button onClick={runCompare}>Run</button>}
+              </div>}
             </section>
             <aside className="gc-explorer-inspector-col" aria-label="Component inspector">
+              {shellMode === "generate" ? (
+                <InspectionDataSource
+                  surface="inspector"
+                  shellMode={shellMode}
+                  generateLive={generateLive}
+                  hasCompare={!!result?.ok}
+                  state={inspectionState}
+                  badges
+                />
+              ) : null}
+              {viewMode === "fibers" && explorerSelected?.stage == null ? (
+                <div data-testid="sensitivity-inspector">
+                  <div className="gc-inspector-head">
+                    <span className="gc-inspector-title">SENSITIVITY</span>
+                    {selection ? <span className="gc-inspector-crumb">L{selection.layer} / Dim {selection.dim}</span> : null}
+                  </div>
+                  {selection && selDetail ? (
+                    <>
+                      <p className="gc-inspector-meta">
+                        x(A)={selDetail.xA.toFixed(4)} · x(B)={selDetail.xB.toFixed(4)} · Δx={selDetail.dx.toFixed(4)}
+                      </p>
+                      <h4>Incoming</h4>
+                      {selDetail.incoming.slice(0, 8).map((e) => (
+                        <RankRow key={`in-${e.L}-${e.i}`} label={`L${e.L} : ${e.i}`} value={e.s} max={inMax} tone="cyan" />
+                      ))}
+                      <h4>Outgoing</h4>
+                      {selDetail.outgoing.slice(0, 8).map((e) => (
+                        <RankRow key={`out-${e.L}-${e.j}`} label={`L${e.L} : ${e.j}`} value={e.s} max={outMax} tone="amber" />
+                      ))}
+                    </>
+                  ) : (
+                    <p className="gc-inspector-meta">Pick a residual on the LOD1 panels, or use Jump to. Sensitivity is not a weight.</p>
+                  )}
+                </div>
+              ) : null}
+              {viewMode === "attention" ? (
+                <AttentionPresentation
+                  layer={attLayer}
+                  head={attHead}
+                  positionA={inspectPosA}
+                  positionB={inspectPosB}
+                  rows={
+                    snapAView || snapBView || generateLive
+                      ? attentionRows
+                      : null
+                  }
+                  statusA={displayed?.A.status ?? "absent"}
+                  statusB={displayed?.B.status ?? "absent"}
+                  reasonA={displayed?.A.reason}
+                  reasonB={displayed?.B.reason}
+                  deltaAvailable={displayed?.deltaAvailable ?? !!(snapAView && snapBView)}
+                  blockedReason={
+                    !generateLive && !result?.ok
+                      ? "Run a comparison to read attention rows."
+                      : generateLive && !snapAView && !snapBView
+                        ? "Waiting for inspection frame…"
+                        : null
+                  }
+                  onPickToken={pickToken}
+                  onHeadChange={(h) => {
+                    setAttHead(h);
+                    setExplorerHead(h);
+                  }}
+                  headCount={pair?.a?.attention.length ?? 8}
+                />
+              ) : null}
+              {viewMode === "explorer" || explorerSelected?.stage != null ? (
+              <>
+              {explorerDetail?.mode === "matrix" ? (
+                <label className="gc-inspector-meta">
+                  Connections
+                  <select
+                    data-testid="lod3-links"
+                    aria-label="LOD3 connections"
+                    value={linkMode}
+                    onChange={(e) => {
+                      const mode = e.target.value as typeof linkMode;
+                      setLinkMode(mode);
+                      const cols = matrixWeightShape?.cols ?? 64;
+                      if ((mode === "row" || mode === "filtered") && (matrixPickedFlat == null || matrixPickedFlat < 0)) {
+                        setMatrixPickedFlat(28 * cols);
+                      }
+                      if (mode === "column" && (matrixPickedFlat == null || matrixPickedFlat < 0)) {
+                        setMatrixPickedFlat(3);
+                      }
+                    }}
+                  >
+                    <option value="selected">Selected</option>
+                    <option value="row">Row</option>
+                    <option value="column">Column</option>
+                    <option value="filtered">Filtered</option>
+                    <option value="all">All</option>
+                  </select>
+                </label>
+              ) : null}
+              {explorerDetail?.mode === "operation" && operationTrace && explorerDetail.termIndex != null && explorerDetail.tensor ? (
+                <PinnedValueTable
+                  trace={operationTrace}
+                  traceB={operationTraceB}
+                  termIndex={explorerDetail.termIndex}
+                  snap={snapAView}
+                  snapOther={snapBView}
+                  layer={explorerDetail.tensor.layer}
+                  stage={explorerDetail.tensor.stage}
+                />
+              ) : null}
+              {diffOpen ? (
+                <DifferenceInspector
+                  metric={diffMetric}
+                  scope={diffScope}
+                  relative={diffRelative}
+                  row={diffRow}
+                  col={diffCol}
+                  hits={diffHits}
+                  status={diffStatus}
+                  hasPrev={diffCursor > 0}
+                  hasNext={diffNext != null}
+                  onMetric={(m) => {
+                    setDiffMetric(m);
+                    setDiffCursor(0);
+                    refreshDiff(m, diffRow, diffCol, 0);
+                  }}
+                  onScope={(s) => {
+                    setDiffScope(s);
+                    setDiffCursor(0);
+                  }}
+                  onRelative={(v) => {
+                    setDiffRelative(v);
+                    setDiffCursor(0);
+                  }}
+                  onRow={setDiffRow}
+                  onCol={setDiffCol}
+                  onRefresh={() => {
+                    setDiffCursor(0);
+                    refreshDiff(diffMetric, diffRow, diffCol, 0);
+                  }}
+                  onPrev={() => {
+                    const next = Math.max(0, diffCursor - 50);
+                    setDiffCursor(next);
+                    refreshDiff(diffMetric, diffRow, diffCol, next);
+                  }}
+                  onNext={() => {
+                    if (diffNext == null) return;
+                    setDiffCursor(diffNext);
+                    refreshDiff(diffMetric, diffRow, diffCol, diffNext);
+                  }}
+                  onCancel={() => workerRef.current?.postMessage({ type: "cancelAnalysis", requestId: diffReq.current })}
+                  onOpen={openDiffHit}
+                  onUsedBy={(hit, j) => {
+                    const i = hit.target.termIndex ?? 0;
+                    setDiffMetric("contribution");
+                    setDiffRow(String(j));
+                    setDiffCol(String(i));
+                    refreshDiff("contribution", String(j), String(i));
+                    openDiffHit({
+                      ...hit,
+                      metric: "contribution",
+                      address: `L${hit.target.layer}/s10/j=${j}/i=${i}`,
+                      target: {
+                        ...hit.target,
+                        ownerId: `block/${hit.target.layer}/10`,
+                        stage: 10,
+                        baseLod: 4,
+                        outputIndex: j,
+                        termIndex: i,
+                        flat: j * 64 + i,
+                      },
+                    });
+                  }}
+                />
+              ) : null}
+              <div data-testid="address" data-owner={explorerNodeId} data-mode={explorerDetail?.mode??"structure"}>
+                {explorerDetail && <strong>{explorerDetail.matrixSource==="weight"?"Weights":"Activations"} · {explorerDetail.ownerId}</strong>}
+                {operationTrace && <p data-testid="nav-result">{operationTrace.resultValue.toPrecision(7)}</p>}
+                {!result?.ok && shellMode === "compare" && <button onClick={runCompare} disabled={loading||running}>Run to inspect activations</button>}
+                {explorerDetail?.mode==="matrix" && matrixPickedFlat!=null && <p>
+                  [{Math.floor(matrixPickedFlat/explorerDetail.cols!)}, {matrixPickedFlat%explorerDetail.cols!}]
+                  {matrixWeightA ? " "+matrixWeightA[matrixPickedFlat]?.toPrecision(6) : " "+pickedScalar}
+                </p>}
+              </div>
               <ComponentInspector
                 nodeId={explorerNodeId}
                 nodeLabel={explorerSelected?.label ?? "Model"}
-                layer={explorerSelected?.layer}
-                stage={explorerSelected?.stage}
-                head={explorerSelected?.stage === 8 ? explorerHead : -1}
+                layer={explorerSelected?.layer??(stage!=null?-1:undefined)}
+                stage={stage}
+                head={explorerSelected?.stage === 8 && !explorerDetail ? explorerHead : -1}
                 side={dataSide === "B" ? "B" : "A"}
                 dataSide={dataSide}
-                position={positionA}
-                positionOther={positionB}
-                snap={snapA}
-                snapOther={snapB}
+                position={inspectPosA}
+                positionOther={inspectPosB}
+                snap={snapAView}
+                snapOther={snapBView}
                 onNavigateNode={(id) => {
                   const n = nodeById(buildModelGraph(), id);
                   if (n) onExplorerSelect(n);
@@ -868,12 +1500,13 @@ export function App() {
                   setExplorerHead(h);
                   setAttHead(h);
                 }}
-                onExplainIndex={explainPickedValue}
-                onOpenMatrix={openMatrixDetail}
+                onExplainIndex={(i,col)=>explainPickedValue(stage===8&&!explorerDetail?explorerHead*(activePosition+1)+i:i,col)}
+                onOpenMatrix={()=>openMatrixDetail()}
                 matrixPickedFlat={matrixPickedFlat}
-                matrixShape={matrixWeightShape}
+                matrixShape={(result?.ok || generateLive) && explorerDetail?.tensor?.layer!==-1?matrixWeightShape:null}
                 matrixValues={matrixWeightA}
                 operationTrace={operationTrace}
+                operationTraceB={operationTraceB}
                 operationLoading={operationLoading}
                 operationError={operationError}
                 traceTermIndex={traceTermIndex}
@@ -882,88 +1515,32 @@ export function App() {
                   setExplorerDetail((d) => (d?.mode === "operation" ? { ...d, termIndex: i } : d));
                 }}
               />
+              </>
+              ) : null}
             </aside>
           </div>
-        ) : (
-        <>
-        <section className="scene-stage" aria-label="3D view">
-          <GlassScene
-            sideA={pair?.a ?? null}
-            sideB={pair?.b ?? null}
-            dataSide={dataSide}
-            viewMode={viewMode}
-            attentionLayer={attLayer}
-            attentionHead={attHead}
-            selection={selection}
-            onSelect={setSelection}
-            topK={topK}
-            adjacentOnly={adjacentOnly}
-            minAbs={minAbs}
-            fiberAnimate={fiberAnimate}
-            cameraResetToken={cameraReset}
-          />
-        </section>
-
-        <aside className="gc-inspector" aria-label="Inspector">
-          <div className="gc-inspector-head">
-            <span className="gc-inspector-title">INSPECTOR</span>
-            {selection ? (
-              <span className="gc-inspector-crumb">
-                L{selection.layer} / Dim {selection.dim}
-              </span>
-            ) : null}
-          </div>
-          {selection && selDetail ? (
-            <>
-              <p className="gc-inspector-meta">
-                x(A)={selDetail.xA.toFixed(4)} · x(B)={selDetail.xB.toFixed(4)} · Δx={selDetail.dx.toFixed(4)}
-              </p>
-              <h4>Incoming</h4>
-              {selDetail.incoming.slice(0, 8).map((e) => (
-                <RankRow
-                  key={`in-${e.L}-${e.i}`}
-                  label={`L${e.L} : ${e.i}`}
-                  value={e.s}
-                  max={inMax}
-                  tone="cyan"
-                />
-              ))}
-              <h4>Outgoing</h4>
-              {selDetail.outgoing.slice(0, 8).map((e) => (
-                <RankRow
-                  key={`out-${e.L}-${e.j}`}
-                  label={`L${e.L} : ${e.j}`}
-                  value={e.s}
-                  max={outMax}
-                  tone="amber"
-                />
-              ))}
-            </>
-          ) : pair ? (
-            <div className="gc-inspector-empty">
-              <p className="gc-inspector-meta">Click a point on the scene or pick L / dim below.</p>
-              <h4>Top-5 next (A)</h4>
-              <ol className="gc-ol">
-                {pair.a.top5.map((t) => (
-                  <li key={t.id}>
-                    {JSON.stringify(t.label)} · {(t.prob * 100).toFixed(1)}%
-                  </li>
-                ))}
-              </ol>
-              <p className="gc-inspector-meta">Max seq {maxSeq} tokens</p>
-            </div>
-          ) : (
-            <p className="gc-inspector-meta">Run comparison to explore sensitivity.</p>
-          )}
-        </aside>
-        </>
-        )}
       </main>
 
       <footer className="gc-footer">
         <div className="gc-footer-left">
           {viewMode === "fibers" ? (
             <>
+              <button
+                type="button"
+                data-testid="compute-sensitivity"
+                disabled={!result?.ok || running || generateLive}
+                onClick={() => {
+                  if (!workerRef.current || !result?.ok) return;
+                  workerRef.current.postMessage({
+                    type: "computeFibers",
+                    runId: result.runId,
+                    positionA,
+                    positionB,
+                  });
+                }}
+              >
+                Compute sensitivity
+              </button>
               <select
                 aria-label="Layer span"
                 value={adjacentOnly ? "adj" : "all"}
@@ -993,7 +1570,7 @@ export function App() {
                 ))}
               </select>
               <select aria-label="Attention head" value={attHead} onChange={(e) => setAttHead(Number(e.target.value))}>
-                {pair?.a.attention.map((_, h) => (
+                {pair?.a?.attention.map((_, h) => (
                   <option key={h} value={h}>
                     H{h}
                   </option>
@@ -1043,7 +1620,12 @@ export function App() {
                 onChange={(e) => {
                   const d = Number(e.target.value);
                   const l = Number(e.target.selectedOptions[0]?.dataset.layer);
-                  if (!Number.isNaN(d) && !Number.isNaN(l)) setSelection({ layer: l, dim: d });
+                  if (!Number.isNaN(d) && !Number.isNaN(l)) {
+                    setSelection({ layer: l, dim: d });
+                    setExplorerNodeId(`block/${l}`);
+                    setExplorerLod(1);
+                    setExplorerDetail(null);
+                  }
                   e.target.value = "";
                 }}
               >
@@ -1070,6 +1652,12 @@ export function App() {
       onResetCamera={resetCamera}
     />
     <RenderStatsOverlay />
+    <NavigationDebugOverlay />
+    <NavigationCanvasRecorder />
+    <NavigationRecorderHud />
+    {navDiagSettings.boundingBoxes || navDiagSettings.raycastHit || navDiagSettings.semanticZoomCandidate ? (
+      <NavigationDiagnosticCanvas />
+    ) : null}
     </>
   );
 }

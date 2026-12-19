@@ -6,6 +6,7 @@ import {
   cloneSettings,
   mergeSettings,
   normalizePanelLayout,
+  normalizeCameraForParallel,
   validateImport,
   type RenderSettings,
 } from "./renderSettings.ts";
@@ -23,6 +24,7 @@ class RenderSettingsStore {
     normalizePanelLayout(this.settings);
     this.load();
     normalizePanelLayout(this.settings);
+    normalizeCameraForParallel(this.settings);
   }
 
   get(): RenderSettings {
@@ -60,6 +62,7 @@ class RenderSettingsStore {
           const parsed = validateImport(JSON.parse(raw));
           if (parsed) {
             normalizePanelLayout(parsed);
+            normalizeCameraForParallel(parsed);
             this.settings = parsed;
             this.scheduleSave();
           }
@@ -69,7 +72,9 @@ class RenderSettingsStore {
       const parsed = validateImport(JSON.parse(raw));
       if (parsed) {
         normalizePanelLayout(parsed);
+        normalizeCameraForParallel(parsed);
         this.settings = parsed;
+        this.scheduleSave();
       }
     } catch {
       /* ignore */

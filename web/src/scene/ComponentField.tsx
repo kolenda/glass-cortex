@@ -14,6 +14,7 @@ import type { ComponentVisual } from "../visual/types";
 import { DIM, LAYERS } from "../sensitivity";
 import type { SceneSelection } from "./sceneTypes";
 import { getRenderSettings } from "../render/renderSettingsStore";
+import { MISSING_COLOR, rmsRgb, signedRgb } from "../inspection/scaleMap";
 
 const _mat = new Matrix4();
 const _color = new Color();
@@ -22,6 +23,13 @@ const _pos = new Vector3();
 const _q = new Quaternion();
 
 function colorFor(c: ComponentVisual, baseHex: string): Color {
+  if (c.missing) return _color.setRGB(MISSING_COLOR.r, MISSING_COLOR.g, MISSING_COLOR.b);
+  if (c.intensity != null) {
+    const rgb = c.signed === false ? rmsRgb(c.intensity) : signedRgb(c.activation, c.intensity);
+    _color.setRGB(rgb[0], rgb[1], rgb[2]);
+    if (c.role === "selected") _color.offsetHSL(0, 0, 0.18);
+    return _color;
+  }
   if (c.role === "selected") return _color.set("#ffffff");
   if (c.role === "incoming") return _color.set("#2dd4bf");
   if (c.role === "outgoing") return _color.set("#fbbf24");
@@ -30,6 +38,13 @@ function colorFor(c: ComponentVisual, baseHex: string): Color {
   _color.set(baseHex);
   const mag = Math.min(1, Math.abs(c.activation) * 0.12);
   return _color.offsetHSL(0, 0, mag * 0.15);
+}
+
+function layoutKey(components: ComponentVisual[]): string {
+  if (components.length === 0) return "0";
+  const a = components[0];
+  const b = components[components.length - 1];
+  return `${components.length}:${a.layer}:${a.dim}:${a.position.join(",")}:${b.position.join(",")}`;
 }
 
 export function ComponentField({
@@ -45,6 +60,7 @@ export function ComponentField({
 }) {
   const coreRef = useRef<InstancedMesh>(null);
   const glowRef = useRef<InstancedMesh>(null);
+  const layoutRef = useRef<string>("");
   const coreGeo = useMemo(() => new SphereGeometry(1, 10, 10), []);
   const glowGeo = useMemo(() => new SphereGeometry(1, 8, 8), []);
   const coreMat = useMemo(
@@ -70,6 +86,9 @@ export function ComponentField({
     core.count = components.length;
     glow.count = components.length;
     const n = getRenderSettings().nodes;
+    const key = layoutKey(components);
+    const rewriteLayout = layoutRef.current !== key;
+    layoutRef.current = key;
     for (let k = 0; k < components.length; k++) {
       const c = components[k];
       const col = colorFor(c, n.baseColor);
@@ -81,19 +100,23 @@ export function ComponentField({
       col.multiplyScalar(c.role === "selected" ? n.selectedBright : n.emissive);
       if (inactive) col.multiplyScalar(n.inactiveOpacity);
       if (muted) col.multiplyScalar(0.12);
-      _pos.set(c.position[0], c.position[1], c.position[2]);
-      _scale.set(r, r, r);
-      _mat.compose(_pos, _q, _scale);
-      core.setMatrixAt(k, _mat);
+      if (rewriteLayout) {
+        _pos.set(c.position[0], c.position[1], c.position[2]);
+        _scale.set(r, r, r);
+        _mat.compose(_pos, _q, _scale);
+        core.setMatrixAt(k, _mat);
+        _scale.set(glowS, glowS, glowS);
+        _mat.compose(_pos, _q, _scale);
+        glow.setMatrixAt(k, _mat);
+      }
       core.setColorAt(k, col);
-      _scale.set(glowS, glowS, glowS);
-      _mat.compose(_pos, _q, _scale);
-      glow.setMatrixAt(k, _mat);
       const gc = col.clone().multiplyScalar(n.haloIntensity);
       glow.setColorAt(k, gc);
     }
-    core.instanceMatrix.needsUpdate = true;
-    glow.instanceMatrix.needsUpdate = true;
+    if (rewriteLayout) {
+      core.instanceMatrix.needsUpdate = true;
+      glow.instanceMatrix.needsUpdate = true;
+    }
     if (core.instanceColor) core.instanceColor.needsUpdate = true;
     if (glow.instanceColor) glow.instanceColor.needsUpdate = true;
   }, [components, muted]);
@@ -112,16 +135,17 @@ export function ComponentField({
     onSelect({ layer: hit.layer, dim: hit.dim });
   };
 
-  if (components.length === 0) return null;
   return (
     <group>
       <instancedMesh
+        userData={{ navPoints: components }}
         ref={glowRef}
         args={[glowGeo, glowMat, capacity]}
         frustumCulled={false}
         renderOrder={renderOrder}
       />
       <instancedMesh
+        userData={{ navPoints: components }}
         ref={coreRef}
         args={[coreGeo, coreMat, capacity]}
         onClick={handleClick}

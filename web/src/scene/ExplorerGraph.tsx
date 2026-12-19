@@ -1,5 +1,7 @@
 import { useMemo } from "react";
 import { buildModelGraph, nodeById, nodesForLod, type ModelNode } from "../inspection/modelGraph";
+import { VisualizationLayerPicker } from "../inspection/VisualizationLayerPicker";
+import type { CompareOverlay } from "../inspection/VisualizationLegend";
 
 type Props = {
   lod: 0 | 1 | 2;
@@ -11,6 +13,16 @@ type Props = {
   onSelectNode: (node: ModelNode) => void;
   onExpandNode?: (node: ModelNode) => void;
   onBack: () => void;
+  onCrumb?:(level:number)=>void;
+  effectiveLod?: 0 | 1 | 2 | 3 | 4;
+  onOpenMatrix?: () => void;
+  onOpenOperation?: () => void;
+  onDifferences?: () => void;
+  encoding?: "structure" | "activations" | "weights";
+  encodingNote?: string;
+  onEncoding?: (value: "structure" | "activations" | "weights") => void;
+  sceneOverlay?: CompareOverlay;
+  onSceneOverlay?: (value: CompareOverlay) => void;
 };
 
 export function ExplorerGraph({
@@ -22,7 +34,16 @@ export function ExplorerGraph({
   onExpandedBlockChange,
   onSelectNode,
   onExpandNode,
-  onBack,
+  onBack,onCrumb,
+  effectiveLod,
+  onOpenMatrix,
+  onOpenOperation,
+  onDifferences,
+  encoding = "structure",
+  encodingNote,
+  onEncoding,
+  sceneOverlay = "none",
+  onSceneOverlay,
 }: Props) {
   const graph = useMemo(() => buildModelGraph(), []);
   const visible = useMemo(() => nodesForLod(graph, lod, expandedBlock), [graph, lod, expandedBlock]);
@@ -33,9 +54,22 @@ export function ExplorerGraph({
         <button type="button" onClick={onBack}>
           ← Back
         </button>
-        <span className="gc-breadcrumbs">{breadcrumbs.join(" › ")}</span>
+        <span className="gc-breadcrumbs">{breadcrumbs.map((b,i)=><span key={i}>{i>0?" › ":""}<button type="button" onClick={()=>onCrumb?.(i===0?0:b==="Layers"||b==="Output"||b==="Embedding"?1:/^L[0-4]$/.test(b)?2:3)}>{b}</button></span>)}</span>
       </div>
-      <MotionBar lod={lod} setLod={onLodChange} expandedBlock={expandedBlock} setExpandedBlock={onExpandedBlockChange} />
+      <MotionBar
+        lod={lod}
+        effectiveLod={effectiveLod ?? lod}
+        setLod={onLodChange}
+        expandedBlock={expandedBlock}
+        setExpandedBlock={onExpandedBlockChange}
+        onOpenMatrix={onOpenMatrix}
+        onOpenOperation={onOpenOperation}
+        onDifferences={onDifferences}
+        encoding={encoding}
+        onEncoding={onEncoding}
+        sceneOverlay={sceneOverlay}
+        onSceneOverlay={onSceneOverlay}
+      />
       <ul className="gc-explorer-tree" role="tree" aria-label="Component index (auxiliary)">
         {visible.map((n) => (
           <li key={n.id}>
@@ -44,7 +78,7 @@ export function ExplorerGraph({
               className={selectedNodeId === n.id ? "active" : ""}
               onClick={() => onSelectNode(n)}
               onDoubleClick={() => {
-                if (onExpandNode && n.kind === "group" && n.layer !== undefined) onExpandNode(n);
+                onExpandNode?.(n);
               }}
             >
               {n.label}
@@ -63,15 +97,32 @@ export function ExplorerGraph({
 
 function MotionBar({
   lod,
+  effectiveLod,
   setLod,
   expandedBlock,
   setExpandedBlock,
+  onOpenMatrix,
+  onOpenOperation,
+  onDifferences,
+  encoding = "structure",
+  onEncoding,
+  sceneOverlay = "none",
+  onSceneOverlay,
 }: {
   lod: 0 | 1 | 2;
+  effectiveLod: 0 | 1 | 2 | 3 | 4;
   setLod: (v: 0 | 1 | 2) => void;
   expandedBlock: number | null;
   setExpandedBlock: (v: number | null) => void;
+  onOpenMatrix?: () => void;
+  onOpenOperation?: () => void;
+  onDifferences?: () => void;
+  encoding?: "structure" | "activations" | "weights";
+  onEncoding?: (value: "structure" | "activations" | "weights") => void;
+  sceneOverlay?: CompareOverlay;
+  onSceneOverlay?: (value: CompareOverlay) => void;
 }) {
+  void lod;
   return (
     <div className="gc-explorer-toolbar" data-testid="explorer-motion-bar">
       <span>LOD</span>
@@ -80,7 +131,7 @@ function MotionBar({
           key={l}
           type="button"
           data-testid={`explorer-lod-${l}`}
-          className={lod === l ? "active" : ""}
+          className={effectiveLod === l ? "active" : ""}
           disabled={l === 2 && expandedBlock === null}
           title={l === 2 && expandedBlock === null ? "Expand a block in the 3D scene (LOD 1) first" : undefined}
           onClick={() => {
@@ -91,6 +142,25 @@ function MotionBar({
           LOD {l}
         </button>
       ))}
+      <button type="button" data-testid="explorer-lod-3" className={effectiveLod === 3 ? "active" : ""} onClick={() => onOpenMatrix?.()}>
+        LOD 3
+      </button>
+      <button type="button" data-testid="explorer-lod-4" className={effectiveLod === 4 ? "active" : ""} onClick={() => onOpenOperation?.()}>
+        LOD 4
+      </button>
+      <button type="button" data-testid="open-differences" onClick={() => onDifferences?.()}>
+        Differences
+      </button>
+      {onEncoding ? (
+        <VisualizationLayerPicker
+          compact
+          encoding={encoding}
+          onEncoding={onEncoding}
+          overlay={sceneOverlay}
+          onOverlay={(v) => onSceneOverlay?.(v)}
+          dataSide="A"
+        />
+      ) : null}
       {expandedBlock !== null ? (
         <button type="button" onClick={() => { setExpandedBlock(null); setLod(1); }}>
           Collapse L{expandedBlock}
@@ -107,15 +177,13 @@ export function explorerBreadcrumbs(
   detail?: { mode: string; outputIndex?: number } | null,
 ): string[] {
   const level = detail?.mode === "operation" ? "LOD4" : detail?.mode === "matrix" ? "LOD3" : `LOD${lod}`;
-  const parts = ["Model", level];
-  if (expandedBlock !== null) parts.push(`L${expandedBlock}`);
-  if (selectedNodeId) {
-    const n = nodeById(buildModelGraph(), selectedNodeId);
-    if (n) {
-      const name =
-        detail?.mode === "operation" && detail.outputIndex != null ? `${n.label}[${detail.outputIndex}]` : n.label;
-      parts.push(name);
-    }
-  }
+  const parts=["Model"];
+  if(lod>=1)parts.push(selectedNodeId?.startsWith("output/")?"Output":selectedNodeId?.startsWith("embedding/")?"Embedding":"Layers");
+  if(lod===2&&expandedBlock!=null)parts.push("L"+expandedBlock);
+  const name=selectedNodeId?nodeById(buildModelGraph(),selectedNodeId)?.label:null;
+  if(lod===1 && selectedNodeId?.match(/^block\/\d+$/))parts.push("L"+selectedNodeId.split("/")[1]);
+  if(name&&!selectedNodeId?.match(/^block\/\d+$/))parts.push(name);
+  if(detail?.mode==="operation")parts[parts.length-1]+="["+detail.outputIndex+"]";
+  parts.push(level);
   return parts;
 }

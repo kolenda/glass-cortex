@@ -27,8 +27,9 @@ export function useOperationInspect(worker: Worker | null, runId: number) {
     }) => {
       if (!worker) return;
       const revision = ++revisionRef.current;
-      const requestId = Date.now();
+      const requestId = revision;
       pendingRef.current = requestId;
+      setTrace(null);
       setLoading(true);
       setError(null);
       const onMsg = (ev: MessageEvent<WorkerOut>) => {
@@ -36,7 +37,7 @@ export function useOperationInspect(worker: Worker | null, runId: number) {
         if (m.type !== "inspectOperation" || m.requestId !== requestId) return;
         if (m.revision !== revision) return;
         worker.removeEventListener("message", onMsg);
-        if (pendingRef.current !== requestId) return;
+        if (pendingRef.current !== requestId || revisionRef.current!==revision) return;
         pendingRef.current = null;
         setLoading(false);
         if (!m.ok || !m.trace) {
@@ -63,5 +64,5 @@ export function useOperationInspect(worker: Worker | null, runId: number) {
     [worker, runId],
   );
 
-  return { trace, loading, error, explain, clear: () => setTrace(null) };
+  return { trace, loading, error, explain, clear: () => {pendingRef.current=null;setLoading(false);setError(null);setTrace(null)} };
 }

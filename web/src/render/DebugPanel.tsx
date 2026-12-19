@@ -1,8 +1,11 @@
+import { navigation } from "../scene/navigationModel";
 import GUI from "lil-gui";
 import { useEffect, useRef, useState } from "react";
 import { renderSettingsStore } from "./renderSettingsStore";
 import type { FiberProfile, RenderSettings } from "./renderSettings";
 import { PRESET_GC22_REFERENCE } from "./renderSettings";
+import { navDiagnosticsStore } from "../navigation/navDiagnosticsStore";
+import { gpuDiagnostics, setGpuDiagnosticsSampling } from "./gpuDiagnostics";
 
 type Props = {
   open: boolean;
@@ -35,8 +38,17 @@ export function RenderDebugPanel({ open, onToggle, onResetCamera }: Props) {
   const drag = useRef<{ dx: number; dy: number } | null>(null);
 
   useEffect(() => {
+    if (!open) {
+      setGpuDiagnosticsSampling(false);
+      return;
+    }
+    setGpuDiagnosticsSampling(true);
+
     const host = hostRef.current;
-    if (!host || !open) return;
+    if (!host) {
+      setGpuDiagnosticsSampling(false);
+      return;
+    }
 
     const s = renderSettingsStore.get();
     const gui = new GUI({ container: host, title: "Render tuning (F2)" });
@@ -84,6 +96,10 @@ export function RenderDebugPanel({ open, onToggle, onResetCamera }: Props) {
       .name("Parallel layers")
       .onChange((v: boolean) => {
         if (v) s.panels.rotationsDeg.fill(0);
+        else if (s.panels.rotationsDeg.every((deg) => Math.abs(deg) < 0.5)) {
+          s.panels.rotationsDeg = [64, 65, 63, 59, -66];
+          if (Math.abs(s.panels.zDelta) < 1e-6) s.panels.zDelta = 0.61;
+        }
         notify(true);
       });
     for (let i = 0; i < 5; i++) {
@@ -149,6 +165,77 @@ export function RenderDebugPanel({ open, onToggle, onResetCamera }: Props) {
     env.add(s.environment, "gridOpacity", 0, 1, 0.01).onChange(() => notify());
     env.add(s.environment, "floorVisible").onChange(() => notify());
 
+    const nav = gui.addFolder("Navigation");
+    nav.add(navigation,"mode",["Manual","Hybrid","Semantic"]).name("Navigation mode")
+      .onChange((mode:string)=>localStorage.setItem("gc.navigation.mode",mode));
+    nav.add(navigation,"duration",300,500,10).name("Transition ms");
+    nav.add(navigation,"speed",0.4,2,0.1).name("Wheel speed");
+    nav.add(navigation,"exitRatio",0.45,0.85,0.01).name("Exit threshold");
+    nav.add(navigation,"cellPx",10,36,1).name("Operation px");
+    const navDiag = navDiagnosticsStore.settings;
+    nav
+      .add(navDiag, "overlayText")
+      .name("Text overlay")
+      .onChange((v: boolean) => navDiagnosticsStore.patch({ overlayText: v }));
+    nav
+      .add(navDiag, "boundingBoxes")
+      .name("Bounding boxes")
+      .onChange((v: boolean) => navDiagnosticsStore.patch({ boundingBoxes: v }));
+    nav
+      .add(navDiag, "raycastHit")
+      .name("Raycast hit")
+      .onChange((v: boolean) => navDiagnosticsStore.patch({ raycastHit: v }));
+    nav
+      .add(navDiag, "cameraPivot")
+      .name("Camera pivot")
+      .onChange((v: boolean) => navDiagnosticsStore.patch({ cameraPivot: v }));
+    nav
+      .add(navDiag, "semanticZoomCandidate")
+      .name("Zoom candidate")
+      .onChange((v: boolean) => navDiagnosticsStore.patch({ semanticZoomCandidate: v }));
+    nav.add({ readOnly: "thresholds in semanticZoom.ts" }, "readOnly").name("Enter 0/1/2").disable();
+    const rec = { recording: navDiag.recording, recordingName: navDiag.recordingName };
+    nav
+      .add(rec, "recordingName")
+      .name("Recording name")
+      .onChange((v: string) => navDiagnosticsStore.patch({ recordingName: v }));
+    nav
+      .add(rec, "recording")
+      .name("Record")
+      .onChange((v: boolean) => navDiagnosticsStore.patch({ recording: v, recordingName: rec.recordingName }));
+    nav
+      .add({ stop: () => navDiagnosticsStore.patch({ recording: false }) }, "stop")
+      .name("Stop");
+    nav
+      .add({ clear: () => navDiagnosticsStore.clearRecording() }, "clear")
+      .name("Clear");
+    nav
+      .add({ exportJson: () => navDiagnosticsStore.downloadExport() }, "exportJson")
+      .name("Export JSON");
+    nav
+      .add({ mark: () => navDiagnosticsStore.markProblem("F2-mark") }, "mark")
+      .name("Mark problem");
+
+    const gpu = gui.addFolder("Rendering / GPU");
+    const bind = (key: keyof typeof gpuDiagnostics, name: string) =>
+      gpu.add(gpuDiagnostics, key).name(name).disable().listen();
+    bind("vendor", "GPU vendor");
+    bind("renderer", "GPU renderer");
+    bind("webglVersion", "WebGL version");
+    bind("requestedPowerPreference", "Requested powerPreference");
+    bind("contextAttributes", "Context attributes");
+    bind("fps", "FPS");
+    bind("frameMs", "Frame time ms");
+    bind("frameMsAvg", "Frame time avg ms");
+    bind("frameMsP95", "Frame time p95 ms");
+    bind("drawCalls", "Draw calls");
+    bind("triangles", "Triangles");
+    bind("geometries", "Geometries");
+    bind("textures", "Textures");
+    bind("canvasWidth", "Canvas width px");
+    bind("canvasHeight", "Canvas height px");
+    bind("dpr", "DPR");
+
     const perf = gui.addFolder("Performance");
     perf.add(s, "pixelRatio", 0.5, 2, 0.05).onChange(() => notify());
     perf.add(s, "pixelRatioMax", 0.5, 2, 0.05).onChange(() => notify());
@@ -213,6 +300,7 @@ export function RenderDebugPanel({ open, onToggle, onResetCamera }: Props) {
       .name("Reset all defaults");
 
     return () => {
+      setGpuDiagnosticsSampling(false);
       gui.destroy();
       guiRef.current = null;
     };

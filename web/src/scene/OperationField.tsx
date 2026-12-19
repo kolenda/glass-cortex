@@ -1,4 +1,6 @@
 import { Line, Text } from "@react-three/drei";
+import { FiberInstancedRenderer } from "./FiberInstancedRenderer";
+import { contributionRibbons } from "./contributionRibbons";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import type { ThreeEvent } from "@react-three/fiber";
@@ -13,6 +15,8 @@ type Props = {
   termIndex?: number;
   /** When set, product bars use B−A instead of the active side. */
   termDeltas?: (number | "N/A")[] | null;
+  /** Values drawn by the fibers when the side is not A. Delta mode passes cB−cA. */
+  fiberValues?: ArrayLike<number> | null;
   onPickTerm?: (i: number) => void;
 };
 
@@ -40,13 +44,14 @@ function absSpan(data: ArrayLike<number>): number {
   return m;
 }
 
-export function OperationField({ anchor, trace, termIndex, termDeltas, onPickTerm }: Props) {
+export function OperationField({ anchor, trace, termIndex, termDeltas, fiberValues, onPickTerm }: Props) {
+  const { gl } = useThree();
   const xRef = useRef<InstancedMesh>(null);
   const wRef = useRef<InstancedMesh>(null);
   const cRef = useRef<InstancedMesh>(null);
   const sRef = useRef<InstancedMesh>(null);
   const { camera, size } = useThree();
-  const terms = trace.terms ?? [];
+  const terms = trace.terms?.length ? trace.terms : trace.operands.map(o=>o.value);
   const n = terms.length;
   const [hover, setHover] = useState<number | null>(null);
   const active = termIndex ?? hover;
@@ -82,10 +87,10 @@ export function OperationField({ anchor, trace, termIndex, termDeltas, onPickTer
     detailViewProbe.rows = n;
     detailViewProbe.cols = linear ? 4 : 1;
     detailViewProbe.opBars = n;
+    detailViewProbe.tiles = ribbons?.fibers.length ?? 0;
     detailViewProbe.opSpanPx = Math.abs(top.y - bot.y) * size.height * 0.5;
     detailViewProbe.spanPx = detailViewProbe.opSpanPx;
     detailViewProbe.cellPx = n > 0 ? detailViewProbe.opSpanPx / n : 0;
-    detailViewProbe.tiles = n;
   });
 
   useLayoutEffect(() => {
@@ -129,6 +134,21 @@ export function OperationField({ anchor, trace, termIndex, termDeltas, onPickTer
     e.stopPropagation();
     if (e.instanceId != null) setHover(e.instanceId);
   };
+  const ribbons = useMemo(() => {
+    if (!linear || n < 1) return null;
+    const step = height / n;
+    const ys = Array.from({ length: n }, (_, i) => y0 + height / 2 - (i + 0.5) * step);
+    const values = fiberValues ?? terms;
+    return contributionRibbons({
+      xInput: anchor[0] - 1.35,
+      xWeight: anchor[0] - 0.45,
+      xProduct: anchor[0] + 0.45,
+      ys,
+      z: anchor[2],
+      values,
+      selected: active,
+    });
+  }, [linear, n, height, y0, anchor, fiberValues, terms, active]);
   const path = useMemo(() => {
     if (active == null || n < 1) return null;
     const step = height / n;
@@ -140,19 +160,27 @@ export function OperationField({ anchor, trace, termIndex, termDeltas, onPickTer
   }, [active, n, height, y0, anchor, linear]);
   const result = trace.captured ?? trace.resultValue;
   const resultColor = Number.isFinite(result) && result < 0 ? "#22d3ee" : "#fbbf24";
+  useLayoutEffect(() => {
+    const canvas = gl.domElement;
+    if (Number.isFinite(result)) canvas.dataset.gcOutputLabel = result.toFixed(3);
+    else delete canvas.dataset.gcOutputLabel;
+    return () => {
+      delete canvas.dataset.gcOutputLabel;
+    };
+  }, [gl, result]);
 
   return (
     <group>
-      <instancedMesh ref={xRef} args={[undefined, undefined, 512]} onClick={onClick} frustumCulled={false} renderOrder={6}>
+      <instancedMesh userData={{gcNav:{kind:"term",id:"term/x"}}} ref={xRef} args={[undefined, undefined, 512]} onClick={onClick} frustumCulled={false} renderOrder={6}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
-      <instancedMesh ref={wRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={6}>
+      <instancedMesh userData={{gcNav:{kind:"term",id:"term/w"}}} ref={wRef} args={[undefined, undefined, 512]} onClick={onClick} frustumCulled={false} renderOrder={6}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
       <instancedMesh
-        ref={cRef}
+        userData={{gcNav:{kind:"term",id:"term/c"}}} ref={cRef}
         args={[undefined, undefined, 512]}
         onClick={onClick}
         onPointerMove={onMove}
@@ -163,14 +191,55 @@ export function OperationField({ anchor, trace, termIndex, termDeltas, onPickTer
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
-      <instancedMesh ref={sRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={6}>
+      <instancedMesh userData={{gcNav:{kind:"term",id:"term/s"}}} ref={sRef} args={[undefined, undefined, 512]} onClick={onClick} frustumCulled={false} renderOrder={6}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
-      <mesh position={[anchor[0] + (linear ? 2.15 : 1.15), y0, anchor[2]]} renderOrder={7} frustumCulled={false}>
+      <mesh userData={{gcNav:{kind:"result",id:"result"}}} position={[anchor[0] + (linear ? 2.15 : 1.15), y0, anchor[2]]} renderOrder={7} frustumCulled={false}>
         <sphereGeometry args={[0.22, 18, 18]} />
         <meshBasicMaterial color={resultColor} toneMapped={false} fog={false} />
       </mesh>
+      {linear && n > 0 && n <= 172
+        ? Array.from({ length: n }, (_, i) => {
+            const step = height / n;
+            const y = y0 + height / 2 - (i + 0.5) * step;
+            const hot = active === i;
+            return (
+              <Line
+                key={`term-path-${i}`}
+                points={[
+                  [anchor[0] - 1.35, y, anchor[2]],
+                  [anchor[0] + 0.45, y, anchor[2]],
+                ]}
+                color={hot ? "#f8fafc" : "#94a3b8"}
+                lineWidth={hot ? 2 : 1}
+                transparent
+                opacity={hot ? 0.95 : 0.28}
+              />
+            );
+          })
+        : null}
+      {ribbons && ribbons.fibers.length > 0 ? (
+        <FiberInstancedRenderer fibers={ribbons.fibers} animate={false} segmentCount={4} />
+      ) : null}
+      {linear ? (
+        <Line
+          points={
+            active != null
+              ? [
+                  [anchor[0] + 1.35, y0 + height / 2 - (active + 0.5) * (height / n), anchor[2]],
+                  [anchor[0] + 1.35, y0, anchor[2]],
+                  [anchor[0] + 2.15, y0, anchor[2]],
+                ]
+              : [
+                  [anchor[0] + 1.35, y0, anchor[2]],
+                  [anchor[0] + 2.15, y0, anchor[2]],
+                ]
+          }
+          color="#f8fafc"
+          lineWidth={2.5}
+        />
+      ) : null}
       {path ? <Line points={path} color="#ffffff" lineWidth={2.5} /> : null}
       {linear ? (
         <>

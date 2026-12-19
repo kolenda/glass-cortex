@@ -2,6 +2,7 @@
 #define TESTING
 
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -195,11 +196,14 @@ void glasscortex_build_transformer_buffer(Transformer *t, const unsigned char* b
     malloc_run_state(&t->state, &t->config);
 }
 
+static void gc_scratch_invalidate(void);
+
 void glasscortex_reset_run_state(Transformer* t) {
     Config* p = &t->config;
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
     memset(t->state.key_cache, 0, p->n_layers * p->seq_len * kv_dim * sizeof(float));
     memset(t->state.value_cache, 0, p->n_layers * p->seq_len * kv_dim * sizeof(float));
+    gc_scratch_invalidate();
 }
 
 void free_transformer(Transformer* t) {
@@ -323,7 +327,10 @@ static void gc_capture_layer(Config* p, RunState* s, float* x, unsigned long lon
     }
 }
 
+static int g_gc_forward_count = 0;
+
 float* forward(Transformer* transformer, int token, int pos) {
+    g_gc_forward_count++;
 
     // a few convenience variables
     Config* p = &transformer->config;
@@ -606,10 +613,22 @@ int str_lookup(char *str, TokenIndex *sorted_vocab, int vocab_size) {
     return res != NULL ? res->id : -1;
 }
 
-void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *n_tokens) {
-    // encode the string text (input) into an upper-bound preallocated tokens[] array
+/* Upper bound on the token count BEFORE BPE merges. Merges only shrink the sequence. */
+static size_t gc_prompt_token_bound(const char* text, int bos, int eos) {
+    size_t n = 0;
+    if (bos) n += 1;
+    if (text && text[0] != '\0') n += 1; /* dummy prefix */
+    if (text) n += strlen(text);         /* at most one token per input byte */
+    if (eos) n += 1;
+    if (n < 1) n = 1;
+    return n;
+}
+
+int encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int max_tokens, int *n_tokens) {
+    // encode the string text (input) into a preallocated tokens[] array
     // bos != 0 means prepend the BOS token (=1), eos != 0 means append the EOS token (=2)
-    if (text == NULL) { fprintf(stderr, "cannot encode NULL text\n"); exit(EXIT_FAILURE); }
+    // returns -1 without writing past max_tokens; the result is not a truncated prompt
+    if (text == NULL || !tokens || !n_tokens || max_tokens < 1) return -1;
 
     if (t->sorted_vocab == NULL) {
         // lazily malloc and sort the vocabulary
@@ -624,13 +643,17 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
     // create a temporary buffer that will store merge candidates of always two consecutive tokens
     // *2 for concat, +1 for null terminator +2 for UTF8 (in case max_token_length is 1)
     char* str_buffer = malloc((t->max_token_length*2 +1 +2) * sizeof(char));
+    if (!str_buffer) return -1;
     size_t str_len = 0;
 
     // start at 0 tokens
     *n_tokens = 0;
 
     // add optional BOS (=1) token, if desired
-    if (bos) tokens[(*n_tokens)++] = 1;
+    if (bos) {
+        if (*n_tokens >= max_tokens) { free(str_buffer); return -1; }
+        tokens[(*n_tokens)++] = 1;
+    }
 
     // add_dummy_prefix is true by default
     // so prepend a dummy prefix token to the input string, but only if text != ""
@@ -638,6 +661,7 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
     // energy to read more of the sentencepiece code to figure out what it's doing
     if (text[0] != '\0') {
         int dummy_prefix = str_lookup(" ", t->sorted_vocab, t->vocab_size);
+        if (*n_tokens >= max_tokens) { free(str_buffer); return -1; }
         tokens[(*n_tokens)++] = dummy_prefix;
     }
 
@@ -678,12 +702,14 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
 
         if (id != -1) {
             // we found this codepoint in vocab, add it as a token
+            if (*n_tokens >= max_tokens) { free(str_buffer); return -1; }
             tokens[(*n_tokens)++] = id;
         } else {
             // byte_fallback encoding: just encode each byte as a token
             // +3 is here because the first 3 vocab elements are <unk>, <s>, </s>
             // so the individual bytes only start at index 3
             for (int i=0; i < str_len; i++) {
+                if (*n_tokens >= max_tokens) { free(str_buffer); return -1; }
                 tokens[(*n_tokens)++] = (unsigned char)str_buffer[i] + 3;
             }
         }
@@ -722,9 +748,13 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
     }
 
     // add optional EOS (=2) token, if desired
-    if (eos) tokens[(*n_tokens)++] = 2;
+    if (eos) {
+        if (*n_tokens >= max_tokens) { free(str_buffer); return -1; }
+        tokens[(*n_tokens)++] = 2;
+    }
 
     free(str_buffer);
+    return 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -889,9 +919,11 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
 
     // encode the (string) prompt into tokens sequence
     int num_prompt_tokens = 0;
-    int* prompt_tokens = (int*)malloc((strlen(prompt)+3) * sizeof(int)); // +3 for '\0', ?BOS, ?EOS
-    encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
-    if (num_prompt_tokens < 1) {
+    size_t prompt_bound = gc_prompt_token_bound(prompt, 1, 0);
+    int* prompt_tokens = (int*)malloc(prompt_bound * sizeof(int));
+    if (!prompt_tokens || prompt_bound > (size_t)INT_MAX ||
+        encode(tokenizer, prompt, 1, 0, prompt_tokens, (int)prompt_bound, &num_prompt_tokens) != 0 ||
+        num_prompt_tokens < 1) {
         fprintf(stderr, "something is wrong, expected at least 1 prompt token\n");
         exit(EXIT_FAILURE);
     }
@@ -1006,7 +1038,10 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
                 sprintf(rendered_prompt, user_template, user_prompt);
             }
             // encode the rendered prompt into tokens
-            encode(tokenizer, rendered_prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
+            if (encode(tokenizer, rendered_prompt, 1, 0, prompt_tokens, 1152, &num_prompt_tokens) != 0) {
+                fprintf(stderr, "prompt tokenization failed\n");
+                exit(EXIT_FAILURE);
+            }
             user_idx = 0; // reset the user index
             user_turn = 0;
             printf("Assistant: ");
@@ -1066,9 +1101,14 @@ int glasscortex_init(const uint8_t* model, size_t model_bytes,
 
 void glasscortex_shutdown(void) {
     if (!g_gc_ready) return;
+    gc_scratch_invalidate();
     free_tokenizer(&g_gc_tokenizer);
     free_transformer(&g_gc_model);
     g_gc_ready = 0;
+}
+
+int glasscortex_forward_count(void) {
+    return g_gc_forward_count;
 }
 
 int glasscortex_max_seq_len(void) {
@@ -1080,6 +1120,9 @@ const char* glasscortex_decode_token(int prev_id, int id) {
     return decode(&g_gc_tokenizer, prev_id, id);
 }
 
+static int gc_tokenize_checked(const char* text, int** ids_out, int* n_out, int limit,
+                               char* error, size_t error_cap);
+
 int glasscortex_run_prompt(const char* text, GlassCortexRunResult* out, char* error, size_t error_cap) {
     if (!g_gc_ready) {
         snprintf(error, error_cap, "engine not initialized");
@@ -1087,17 +1130,9 @@ int glasscortex_run_prompt(const char* text, GlassCortexRunResult* out, char* er
     }
     if (!text) text = "";
     memset(out, 0, sizeof(*out));
-    int ids[512];
+    int* ids = NULL;
     int n = 0;
-    encode(&g_gc_tokenizer, (char*)text, 1, 0, ids, &n);
-    if (n < 1) {
-        snprintf(error, error_cap, "empty token sequence");
-        return -1;
-    }
-    if (n > g_gc_model.config.seq_len) {
-        snprintf(error, error_cap, "sequence exceeds limit of %d tokens", g_gc_model.config.seq_len);
-        return -1;
-    }
+    if (gc_tokenize_checked(text, &ids, &n, g_gc_model.config.seq_len, error, error_cap) != 0) return -1;
     glasscortex_reset_run_state(&g_gc_model);
     float* logits = NULL;
     for (int pos = 0; pos < n; ++pos) {
@@ -1114,6 +1149,7 @@ int glasscortex_run_prompt(const char* text, GlassCortexRunResult* out, char* er
     size_t att_count = (size_t)g_gc_model.config.n_heads * (size_t)g_gc_model.config.seq_len;
     out->last_layer_attention = (float*)malloc(att_count * sizeof(float));
     memcpy(out->last_layer_attention, g_gc_model.state.att, att_count * sizeof(float));
+    free(ids);
     return 0;
 }
 
@@ -1139,9 +1175,52 @@ static int gc_layer_pair_offset(int L, int M) {
     return -1;
 }
 
-static int gc_encode_prompt(const char* text, int* ids, int* n_out, char* error, size_t error_cap) {
+static int gc_tokenize_checked(const char* text, int** ids_out, int* n_out, int limit,
+                               char* error, size_t error_cap) {
+    if (!text) text = "";
+    size_t bound = gc_prompt_token_bound(text, 1, 0);
+    if (bound > (size_t)INT_MAX) {
+        snprintf(error, error_cap, "prompt too long");
+        return -1;
+    }
+    int* ids = (int*)malloc(bound * sizeof(int));
+    if (!ids) {
+        snprintf(error, error_cap, "allocation failed");
+        return -1;
+    }
     int n = 0;
-    encode(&g_gc_tokenizer, (char*)text, 1, 0, ids, &n);
+    if (encode(&g_gc_tokenizer, (char*)text, 1, 0, ids, (int)bound, &n) != 0) {
+        free(ids);
+        snprintf(error, error_cap, "token buffer exceeded");
+        return -1;
+    }
+    if (n < 1) {
+        free(ids);
+        snprintf(error, error_cap, "empty token sequence");
+        return -1;
+    }
+    if (limit > 0 && n > limit) {
+        free(ids);
+        snprintf(error, error_cap, "sequence exceeds limit of %d tokens", limit);
+        return -1;
+    }
+    *ids_out = ids;
+    *n_out = n;
+    return 0;
+}
+
+static int gc_encode_prompt(const char* text, int* ids, int ids_cap, int* n_out, char* error, size_t error_cap) {
+    if (!text) text = "";
+    size_t bound = gc_prompt_token_bound(text, 1, 0);
+    if (!ids || ids_cap < 1 || (size_t)ids_cap < bound) {
+        snprintf(error, error_cap, "token buffer exceeded");
+        return -1;
+    }
+    int n = 0;
+    if (encode(&g_gc_tokenizer, (char*)text, 1, 0, ids, ids_cap, &n) != 0) {
+        snprintf(error, error_cap, "token buffer exceeded");
+        return -1;
+    }
     if (n < 1) {
         snprintf(error, error_cap, "empty token sequence");
         return -1;
@@ -1177,6 +1256,7 @@ static float* gc_forward_prefix_last(int* ids, int n, float* blocks, float* att_
 
 static void gc_forward_from_layer(int token, int pos, int first_layer, float* x_state,
                                   float* capture_blocks) {
+    gc_scratch_invalidate();
     Config* p = &g_gc_model.config;
     memcpy(g_gc_model.state.x, x_state, (size_t)p->dim * sizeof(float));
     g_gc_skip_embed = 1;
@@ -1236,9 +1316,9 @@ int glasscortex_analyze_prompt(const char* text, GlassCortexAnalysis* out, char*
     }
     if (!text) text = "";
     memset(out, 0, sizeof(*out));
-    int ids[512];
+    int* ids = NULL;
     int n = 0;
-    if (gc_encode_prompt(text, ids, &n, error, error_cap) != 0) return -1;
+    if (gc_tokenize_checked(text, &ids, &n, g_gc_model.config.seq_len, error, error_cap) != 0) return -1;
 
     Config* p = &g_gc_model.config;
     size_t blocks_sz = (size_t)p->n_layers * (size_t)p->dim;
@@ -1250,6 +1330,7 @@ int glasscortex_analyze_prompt(const char* text, GlassCortexAnalysis* out, char*
         free(blocks);
         free(att_all);
         free(sens);
+        free(ids);
         snprintf(error, error_cap, "allocation failed");
         return -1;
     }
@@ -1260,6 +1341,7 @@ int glasscortex_analyze_prompt(const char* text, GlassCortexAnalysis* out, char*
         free(blocks);
         free(att_all);
         free(sens);
+        free(ids);
         snprintf(error, error_cap, "allocation failed");
         return -1;
     }
@@ -1284,6 +1366,7 @@ int glasscortex_analyze_prompt(const char* text, GlassCortexAnalysis* out, char*
     r->block_outputs = blocks;
     r->all_layer_attention = att_all;
     out->sensitivity = sens;
+    free(ids);
     return 0;
 }
 

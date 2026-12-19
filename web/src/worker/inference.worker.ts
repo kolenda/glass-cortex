@@ -3,28 +3,42 @@ import { GC_STAGE_ATTENTION_PROBS, GC_STAGE_LOGITS } from "../inspection/stages"
 import { runResultFromSnapshot } from "../inspection/selectors";
 import type { PositionSnapshot, SessionInfo, TensorDescriptor } from "../inspection/types";
 import {
-  clearInspectionCache,
+  dropCompareCaches,
   dropSessionCaches,
+  dropSourceRunCaches,
   getCachedKv,
   getCachedPosition,
   getCachedSensitivity,
-  getCachedTile,
   getCachedTrace,
+  inspectionCacheStats,
   putCachedKv,
   putCachedPosition,
   putCachedSensitivity,
-  putCachedTile,
   putCachedTrace,
+  resetInspectionCounters,
 } from "../inspection/cache";
+import {
+  inspectTraceForSource,
+  mapKvHead,
+  readKvForSource,
+  readWeightCached,
+  resolveInspection,
+  resolveSourceMeta,
+  type InspectionHost,
+} from "./inspectionService.ts";
+import { parseSourceRef, kvRangeError } from "../inspection/sourceRef.ts";
+import { snapshotFromCapture } from "../inspection/snapshotAdapter.ts";
+import { INSPECTION_MODEL_KEY } from "../inspection/sourceRef.ts";
 import { softmaxTop5FromLogits } from "../inspection/distribution";
 import { setFp32Bridge } from "../inspection/fp32";
 import { traceOpId } from "../inspection/operationTrace";
 import type { OperationTrace } from "../inspection/operationTrace";
 import { runVerifyOperationsSuite } from "../inspection/verifyOperationsSuite";
+import { analyzeDifferences, linearPairCount } from "../inspection/differences";
 import type { KvSliceReader, WeightTileReader } from "../inspection/tensorResolver";
-import { validateSnapshot } from "../inspection/validateSnapshot";
 import { SENS_FLOATS } from "../sensitivity";
 import type { CompareRequest, WorkerIn, WorkerOut, RunResult } from "./types";
+import { createGenerationBridge, isGenCommand, type GenerationBridge } from "./generationBridge.ts";
 
 type TensorDescEmbind = {
   stage: number;
@@ -87,6 +101,7 @@ type GlassModule = {
   getTensorCatalog: () => {
     tensorDetailApiVersion: number;
     dim: number;
+    vocabSize?: number;
     sharedClassifier: number;
     weights: { weightId: number; name: string; rows: number; cols: number }[];
     error: string;
@@ -132,6 +147,7 @@ function normalizeIds(ids: number[] | string | ArrayLike<number>): number[] {
 
 let activeRunId = 0;
 let cancelRunId: number | null = null;
+let analysisGen = 0;
 let fibersCancelRunId: number | null = null;
 let fibersRunning = false;
 let lastCompare:
@@ -142,7 +158,23 @@ let lastCompare:
     }
   | null = null;
 
-const WASM_CACHE_BUST = "gc3.1-ops-v1";
+const WASM_CACHE_BUST = "gc4.1-gen-v1";
+
+let generationBridge: GenerationBridge | null = null;
+let workerInbox: Promise<void> = Promise.resolve();
+
+function ensureGenerationBridge(): GenerationBridge {
+  if (!generationBridge) {
+    generationBridge = createGenerationBridge({
+      mod: mod! as Parameters<typeof createGenerationBridge>[0]["mod"],
+      post: (out) => self.postMessage(out),
+      yieldToEventLoop: yieldToWorker,
+      isSensitivityActive: () => fibersRunning,
+      normalizeIds,
+    });
+  }
+  return generationBridge;
+}
 
 async function loadModule(): Promise<GlassModule> {
   const scriptUrl = new URL(`/wasm/glass-cortex.js?v=${WASM_CACHE_BUST}`, self.location.origin).href;
@@ -289,43 +321,85 @@ type InspectionSideResult = {
 };
 
 function loadCapture(sessionId: number, position: number): PositionSnapshot | { error: string } {
+  const packed = loadCapturePacked(sessionId, position);
+  if ("error" in packed) return packed;
+  return packed.snap;
+}
+
+function loadCapturePacked(
+  sessionId: number,
+  position: number,
+): { snap: PositionSnapshot; fromCache: boolean } | { error: string } {
   if (!mod) return { error: "module not ready" };
   const hit = getCachedPosition(sessionId, position);
-  if (hit) return hit;
+  if (hit) return { snap: hit, fromCache: true };
   const capRaw = mod.capturePosition(sessionId, position);
   if (capRaw.error) return { error: capRaw.error };
-  const snap: PositionSnapshot = {
+  const snap = snapshotFromCapture(
     sessionId,
-    position: capRaw.position,
-    schemaVersion: capRaw.schemaVersion,
-    floatCount: capRaw.floatCount,
-    values: new Float32Array(embindToArray(capRaw.values)),
-    descriptors: descFromEmbind(capRaw.descriptors),
-    timingMs: 0,
-  };
-  const validation = validateSnapshot(snap);
-  if (!validation.ok) return { error: validation.error };
+    {
+      position: capRaw.position,
+      schemaVersion: capRaw.schemaVersion,
+      floatCount: capRaw.floatCount,
+      values: new Float32Array(embindToArray(capRaw.values)),
+      descriptors: descFromEmbind(capRaw.descriptors),
+    },
+    0,
+  );
+  if ("error" in snap) return snap;
   putCachedPosition(snap);
-  return snap;
+  return { snap, fromCache: false };
+}
+
+function inspectionHost(): InspectionHost {
+  return {
+    modelKey: INSPECTION_MODEL_KEY,
+    maxSeqLen: () => mod!.maxSeqLen(),
+    decodeToken: (prev, id) => mod!.decodeToken(prev, id),
+    captureCompare: (sessionId, position) => loadCapturePacked(sessionId, position),
+    readWeightTile: (weightId, layer, r0, r1, c0, c1) => {
+      const raw = mod!.readWeightTile(weightId, layer, r0, r1, c0, c1);
+      return { data: embindToArray(raw.data), error: raw.error };
+    },
+    readKvSlice: (sessionId, layer, kind, kvHead, t0, t1, queryPosition) => {
+      const raw = mod!.readKvSlice(sessionId, layer, kind, kvHead, t0, t1, queryPosition);
+      return { data: embindToArray(raw.data), error: raw.error };
+    },
+    compareRun: () =>
+      lastCompare
+        ? {
+            runId: lastCompare.runId,
+            sideA: {
+              sessionId: lastCompare.sideA.sessionId,
+              position: lastCompare.sideA.position,
+              ids: lastCompare.sideA.run.ids ?? [],
+              tokenLabels: lastCompare.sideA.run.tokenLabels ?? [],
+            },
+            sideB: {
+              sessionId: lastCompare.sideB.sessionId,
+              position: lastCompare.sideB.position,
+              ids: lastCompare.sideB.run.ids ?? [],
+              tokenLabels: lastCompare.sideB.run.tokenLabels ?? [],
+            },
+          }
+        : null,
+    heldSessions: () => ({ a: heldSessionA, b: heldSessionB }),
+    runtime: () => generationBridge?.runtime ?? null,
+  };
 }
 
 function weightReader(modelKey: string): WeightTileReader {
-  return (weightId, layer, r0, r1, c0, c1) => {
-    const key = `${modelKey}:w:${weightId}:${layer}:${r0},${r1},${c0},${c1}`;
-    const hit = getCachedTile(key);
-    if (hit) return hit;
-    if (!mod) return { error: "module not ready" };
-    const raw = mod.readWeightTile(weightId, layer, r0, r1, c0, c1);
-    if (raw.error) return { error: raw.error };
-    const data = new Float32Array(embindToArray(raw.data));
-    putCachedTile(key, data);
-    return data;
-  };
+  void modelKey;
+  return (weightId, layer, r0, r1, c0, c1) => readWeightCached(inspectionHost(), weightId, layer, r0, r1, c0, c1);
 }
 
-function kvReader(modelKey: string, sessionId: number): KvSliceReader {
+function kvReader(modelKey: string, sessionId: number, source?: import("../inspection/sourceRef").SourceRef): KvSliceReader {
+  void modelKey;
   return (layer, kind, kvHead, t0, t1, queryPosition) => {
-    const key = `${modelKey}:kv:${sessionId}:${layer}:${kind}:${kvHead}:${t0},${t1}@${queryPosition}`;
+    const range = kvRangeError(t0, t1, queryPosition);
+    if (range) return { error: range };
+    if (source) return readKvForSource(inspectionHost(), source, sessionId, layer, kind, kvHead, t0, t1);
+    const key = `session:${sessionId}:kv:${layer}:${kind}:${kvHead}:${t0},${t1}@${queryPosition}`;
     const hit = getCachedKv(key);
     if (hit) return hit;
     if (!mod) return { error: "module not ready" };
@@ -335,10 +409,6 @@ function kvReader(modelKey: string, sessionId: number): KvSliceReader {
     putCachedKv(key, data);
     return data;
   };
-}
-
-function traceCacheKey(sessionId: number, p: number, layer: number, stage: number, idx: number) {
-  return `${sessionId}:${p}:trace:${layer}:${stage}:${idx}`;
 }
 
 function runInspectionSide(text: string, runId: number): InspectionSideResult | { error: string } {
@@ -362,17 +432,19 @@ function runInspectionSide(text: string, runId: number): InspectionSideResult | 
   }
   if (capRaw.error) return { error: `capturePosition: ${capRaw.error}` };
   if (cancelRunId === runId) return { error: "cancelled" };
-  const snap: PositionSnapshot = {
-    sessionId: sessRaw.sessionId,
-    position: capRaw.position,
-    schemaVersion: capRaw.schemaVersion,
-    floatCount: capRaw.floatCount,
-    values: new Float32Array(embindToArray(capRaw.values)),
-    descriptors: descFromEmbind(capRaw.descriptors),
-    timingMs: performance.now() - t0,
-  };
-  const snapOk = validateSnapshot(snap);
-  if (!snapOk.ok) return { error: `capture: ${snapOk.error}` };
+  const snapOrErr = snapshotFromCapture(
+    sessRaw.sessionId,
+    {
+      position: capRaw.position,
+      schemaVersion: capRaw.schemaVersion,
+      floatCount: capRaw.floatCount,
+      values: new Float32Array(embindToArray(capRaw.values)),
+      descriptors: descFromEmbind(capRaw.descriptors),
+    },
+    performance.now() - t0,
+  );
+  if ("error" in snapOrErr) return { error: `capture: ${snapOrErr.error}` };
+  const snap = snapOrErr;
   const nLayers = 5;
   const dim = 64;
   const nHeads = 8;
@@ -578,9 +650,20 @@ async function ensureEngine() {
   });
 }
 
-self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
-  const msg = ev.data;
+async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
   try {
+    if (isGenCommand(msg.type)) {
+      await ensureEngine();
+      const genMsg = msg as Parameters<GenerationBridge["dispatch"]>[0];
+      const previousRun = generationBridge?.runtime.activeRunId ?? null;
+      await ensureGenerationBridge().dispatch(genMsg);
+      if (genMsg.type === "genCancel") {
+        dropSourceRunCaches("generate", genMsg.runId);
+      } else if (genMsg.type === "genStart" && previousRun != null && previousRun !== genMsg.runId) {
+        dropSourceRunCaches("generate", previousRun);
+      }
+      return;
+    }
     if (msg.type === "cancel") {
       cancelRunId = msg.runId;
       fibersCancelRunId = msg.runId;
@@ -596,6 +679,27 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
           runId: req.runId,
           ok: false,
           error: "cancelled",
+        } satisfies WorkerOut);
+        return;
+      }
+      if (req.source) {
+        const resolved = resolveInspection(inspectionHost(), req.source);
+        if ("error" in resolved) {
+          self.postMessage({
+            type: "capturePosition",
+            requestId: req.requestId,
+            runId: req.runId,
+            ok: false,
+            error: resolved.error,
+          } satisfies WorkerOut);
+          return;
+        }
+        self.postMessage({
+          type: "capturePosition",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: true,
+          snapshot: resolved.snapshot,
         } satisfies WorkerOut);
         return;
       }
@@ -619,9 +723,59 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
       } satisfies WorkerOut);
       return;
     }
+    if (msg.type === "resolveInspection") {
+      await ensureEngine();
+      const resolved = resolveInspection(inspectionHost(), msg.source);
+      if ("error" in resolved) {
+        self.postMessage({
+          type: "resolveInspection",
+          requestId: msg.requestId,
+          runId: msg.runId,
+          ok: false,
+          error: resolved.error,
+        } satisfies WorkerOut);
+        return;
+      }
+      self.postMessage({
+        type: "resolveInspection",
+        requestId: msg.requestId,
+        runId: msg.runId,
+        ok: true,
+        source: resolved.source,
+        snapshot: resolved.snapshot,
+        session: resolved.session,
+        logits: resolved.logits,
+        top5: resolved.top5,
+        cacheHit: resolved.cacheHit,
+        forwards: inspectionCacheStats().forwards,
+      } satisfies WorkerOut);
+      return;
+    }
+    if (msg.type === "inspectionStats") {
+      const heap = mod?.HEAPU8?.byteLength;
+      self.postMessage({
+        type: "inspectionStats",
+        requestId: msg.requestId,
+        ok: true,
+        stats: inspectionCacheStats(),
+        heapBytes: heap,
+      } satisfies WorkerOut);
+      return;
+    }
+    if (msg.type === "resetInspectionCounters") {
+      resetInspectionCounters();
+      self.postMessage({
+        type: "resetInspectionCounters",
+        requestId: msg.requestId,
+        ok: true,
+      } satisfies WorkerOut);
+      return;
+    }
     if (msg.type === "computeSensitivity") {
       await ensureEngine();
       const req = msg;
+      fibersRunning = true;
+      try {
       if (!lastCompare || lastCompare.runId !== req.runId) return;
       const sidePack = req.side === "A" ? lastCompare.sideA : lastCompare.sideB;
       const sessionId = req.sessionId;
@@ -665,6 +819,9 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
         timingMs: 0,
       } satisfies WorkerOut);
       return;
+      } finally {
+        fibersRunning = false;
+      }
     }
     if (msg.type === "computeFibers") {
       await ensureEngine();
@@ -708,6 +865,20 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
     if (msg.type === "inspectTensor") {
       await ensureEngine();
       const req = msg;
+      if (req.source) {
+        const meta = resolveSourceMeta(inspectionHost(), req.source);
+        if (!meta.ok) {
+          self.postMessage({
+            type: "inspectTensor",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: false,
+            error: meta.error,
+          } satisfies WorkerOut);
+          return;
+        }
+      }
       if (req.weightId != null) {
         const data = weightReader("stories260K")(req.weightId, req.layer ?? 0, req.r0 ?? 0, req.r1 ?? 0, req.c0 ?? 0, req.c1 ?? 0);
         if ("error" in data) {
@@ -739,14 +910,70 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
         );
         return;
       }
-      if (req.kvKind != null && req.kvHead != null && req.t0 != null && req.t1 != null && req.layer != null) {
-        const data = kvReader("stories260K", req.sessionId)(
+      if (req.kvKind != null && (req.kvHead != null || req.queryHead != null) && req.t0 != null && req.t1 != null && req.layer != null) {
+        const mapped = mapKvHead(req.kvHead, req.queryHead);
+        if (typeof mapped !== "number") {
+          self.postMessage({
+            type: "inspectTensor",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: false,
+            error: mapped.error,
+          } satisfies WorkerOut);
+          return;
+        }
+        let sessionId = req.sessionId;
+        let queryPosition = req.queryPosition;
+        let source = req.source;
+        if (req.source) {
+          const parsed = parseSourceRef(req.source);
+          if (!parsed.ok) {
+            self.postMessage({
+              type: "inspectTensor",
+              requestId: req.requestId,
+              runId: req.runId,
+              revision: req.revision,
+              ok: false,
+              error: parsed.error,
+            } satisfies WorkerOut);
+            return;
+          }
+          const meta = resolveSourceMeta(inspectionHost(), parsed.ref);
+          if (!meta.ok) {
+            self.postMessage({
+              type: "inspectTensor",
+              requestId: req.requestId,
+              runId: req.runId,
+              revision: req.revision,
+              ok: false,
+              error: meta.error,
+            } satisfies WorkerOut);
+            return;
+          }
+          sessionId = meta.sessionId;
+          queryPosition = parsed.ref.p;
+          source = parsed.ref;
+        }
+        const range = kvRangeError(req.t0, req.t1, queryPosition);
+        if (range) {
+          self.postMessage({
+            type: "inspectTensor",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: false,
+            error: range,
+          } satisfies WorkerOut);
+          return;
+        }
+        const data = kvReader("stories260K", sessionId, source)(
           req.layer,
           req.kvKind,
-          req.kvHead,
+          mapped,
           req.t0,
           req.t1,
-          req.queryPosition,
+          queryPosition,
         );
         if ("error" in data) {
           self.postMessage({
@@ -782,6 +1009,77 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
         revision: req.revision,
         ok: false,
         error: "inspectTensor: specify weightId or kv slice",
+      } satisfies WorkerOut);
+      return;
+    }
+    if (msg.type === "cancelAnalysis") {
+      analysisGen += 1;
+      return;
+    }
+    if (msg.type === "analyzeDifferences") {
+      await ensureEngine();
+      const req = msg;
+      const gen = ++analysisGen;
+      let snapA: PositionSnapshot | { error: string };
+      let snapB: PositionSnapshot | { error: string };
+      if (req.sourceA && req.sourceB) {
+        const resolvedA = resolveInspection(inspectionHost(), req.sourceA);
+        const resolvedB = resolveInspection(inspectionHost(), req.sourceB);
+        snapA = "error" in resolvedA ? resolvedA : resolvedA.snapshot;
+        snapB = "error" in resolvedB ? resolvedB : resolvedB.snapshot;
+      } else {
+        snapA = loadCapture(req.sessionA, req.positionA);
+        snapB = loadCapture(req.sessionB, req.positionB);
+      }
+      if ("error" in snapA || "error" in snapB) {
+        self.postMessage({
+          type: "analyzeDifferences",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: "error" in snapA ? snapA.error : (snapB as { error: string }).error,
+        } satisfies WorkerOut);
+        return;
+      }
+      const report = await analyzeDifferences({
+        snapA,
+        snapB,
+        readWeight: weightReader("stories260K"),
+        metrics: req.metrics,
+        filters: req.filters,
+        limit: req.limit,
+        cursor: req.cursor,
+        layer: req.layer,
+        stage: req.stage,
+        control: {
+          aborted: () => gen !== analysisGen,
+          tick: () => new Promise((resolve) => setTimeout(resolve, 0)),
+        },
+      });
+      if (gen !== analysisGen || report.cancelled) {
+        self.postMessage({
+          type: "analyzeDifferences",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: "cancelled",
+        } satisfies WorkerOut);
+        return;
+      }
+      if (!req.metrics.includes("contribution")) report.linearPairs = linearPairCount();
+      if (mod) {
+        for (const hit of report.hits) {
+          if ((hit.metric === "probability" || hit.metric === "logit") && hit.target.outputIndex != null) {
+            hit.token = mod.decodeToken(0, hit.target.outputIndex);
+          }
+        }
+      }
+      self.postMessage({
+        type: "analyzeDifferences",
+        requestId: req.requestId,
+        runId: req.runId,
+        ok: true,
+        report,
       } satisfies WorkerOut);
       return;
     }
@@ -877,6 +1175,30 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
     if (msg.type === "inspectOperation") {
       await ensureEngine();
       const req = msg;
+      if (req.source) {
+        const traced = inspectTraceForSource(inspectionHost(), req.source, req.layer, req.stage, req.outputIndex);
+        if ("error" in traced) {
+          self.postMessage({
+            type: "inspectOperation",
+            requestId: req.requestId,
+            runId: req.runId,
+            revision: req.revision,
+            ok: false,
+            error: traced.error,
+          } satisfies WorkerOut);
+          return;
+        }
+        self.postMessage({
+          type: "inspectOperation",
+          requestId: req.requestId,
+          runId: req.runId,
+          revision: req.revision,
+          ok: !traced.trace.error,
+          error: traced.trace.error,
+          trace: traced.trace,
+        } satisfies WorkerOut);
+        return;
+      }
       const loaded = loadCapture(req.sessionId, req.position);
       if ("error" in loaded) {
         self.postMessage({
@@ -889,7 +1211,7 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
         } satisfies WorkerOut);
         return;
       }
-      const cacheKey = traceCacheKey(req.sessionId, req.position, req.layer, req.stage, req.outputIndex);
+      const cacheKey = `session:${req.sessionId}:${req.position}:trace:${req.layer}:${req.stage}:${req.outputIndex}`;
       const cached = getCachedTrace<import("../inspection/operationTrace").OperationTrace>(cacheKey);
       if (cached) {
         self.postMessage({
@@ -941,6 +1263,7 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
       const out: WorkerOut = {
         type: "ready",
         maxSeqLen: mod!.maxSeqLen(),
+        vocabSize: Number(cat.vocabSize) || undefined,
         capabilities: {
           tensorDetail: !cat.error,
           inspectOps: !cat.error,
@@ -951,6 +1274,7 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
       return;
     }
     if (msg.type === "compare") {
+      analysisGen += 1;
       await ensureEngine();
       const req = msg as CompareRequest;
       activeRunId = req.runId;
@@ -969,7 +1293,7 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
         mod!.closeSession(heldSessionB);
       }
       heldSessionA = heldSessionB = null;
-      clearInspectionCache();
+      dropCompareCaches();
 
       const tCompare0 = performance.now();
       progress("Running prompt A (session)…", 0.1);
@@ -1035,6 +1359,10 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
     const message = e instanceof Error ? e.message : String(e);
     self.postMessage({ type: "error", message } satisfies WorkerOut);
   }
+}
+
+self.onmessage = (ev: MessageEvent<WorkerIn>) => {
+  workerInbox = workerInbox.then(() => handleWorkerMessage(ev.data));
 };
 
 export type { RunResult };

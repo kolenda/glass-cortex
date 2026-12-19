@@ -1,5 +1,17 @@
-import type { PositionSnapshot, SessionInfo } from "./types";
-import { validateSnapshot } from "./validateSnapshot";
+import { descriptorKey, indexDescriptors, type DescriptorIndex } from "./snapshotAdapter.ts";
+import type { PositionSnapshot, SessionInfo } from "./types.ts";
+import { validateSnapshot } from "./validateSnapshot.ts";
+
+const descriptorIndexes = new WeakMap<PositionSnapshot, DescriptorIndex>();
+
+export function descriptorsOf(snap: PositionSnapshot): DescriptorIndex {
+  let index = descriptorIndexes.get(snap);
+  if (!index) {
+    index = indexDescriptors(snap.descriptors);
+    descriptorIndexes.set(snap, index);
+  }
+  return index;
+}
 
 export type TensorRef = {
   layer: number;
@@ -46,6 +58,13 @@ export function findDescriptor(
   stage: number,
   head = -1,
 ): { offset: number; rows: number; cols: number } | null {
+  const index = descriptorsOf(snap);
+  const exact = index.get(descriptorKey(layer, stage, head));
+  if (exact) return { offset: exact.offsetFloats, rows: exact.rows, cols: exact.cols };
+  if (head >= 0) {
+    const grouped = index.get(descriptorKey(layer, stage, -1));
+    if (grouped) return { offset: grouped.offsetFloats, rows: grouped.rows, cols: grouped.cols };
+  }
   for (const d of snap.descriptors) {
     if (d.stage !== stage) continue;
     if (d.layer !== layer) continue;
@@ -96,6 +115,8 @@ export function logitsFromSnapshot(snap: PositionSnapshot, vocab = 512): Float32
   return null;
 }
 
-export function sessionTokenId(session: SessionInfo, p: number): number {
-  return session.ids[p] ?? 0;
+export function sessionTokenId(session: SessionInfo, p: number): number | null {
+  if (p < 0 || p >= session.ids.length) return null;
+  const id = session.ids[p];
+  return Number.isInteger(id) ? id : null;
 }

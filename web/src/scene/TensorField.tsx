@@ -1,8 +1,10 @@
 import { Line, Text } from "@react-three/drei";
+import { BufferGeometry, Float32BufferAttribute } from "three";
+import { matrixLinkCount, type MatrixLinkMode } from "./matrixLinks";
 import { useFrame, useThree } from "@react-three/fiber";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ThreeEvent } from "@react-three/fiber";
-import { Color, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
+import { DoubleSide, Color, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
 import { tilesAtBlockSize, tilesForViewport, type TensorTile } from "../inspection/tensorTiles";
 import { detailCenterY, matrixExtent, MATRIX_GAP } from "./detailLayout";
 import { detailViewProbe } from "./detailProbe";
@@ -17,6 +19,10 @@ type Props = {
   inputValues?: Float32Array | null;
   outputValues?: Float32Array | null;
   pickedFlat?: number | null;
+  linkMode?: MatrixLinkMode;
+  ownerLayer?: number;
+  ownerStage?: number;
+  ownerId?: string;
   onPickCell?: (r: number, c: number, flatIndex: number) => void;
 };
 
@@ -63,6 +69,10 @@ export function TensorField({
   inputValues,
   outputValues,
   pickedFlat,
+  linkMode = "selected",
+  ownerLayer = 0,
+  ownerStage = 10,
+  ownerId = "",
   onPickCell,
 }: Props) {
   const meshRef = useRef<InstancedMesh>(null);
@@ -86,8 +96,7 @@ export function TensorField({
     const gridW = gridH * (extent.width / extent.height);
     return capTiles(display, rows, cols, tilesForViewport(display, rows, cols, gridW, gridH, 8));
   }, [display, rows, cols, spanPx, extent.width, extent.height]);
-  const tileMap = useRef<TensorTile[]>([]);
-  tileMap.current = tiles;
+
   const globalSpan = useMemo(() => spanOf(display), [display]);
   const inSpan = useMemo(() => (inputValues ? spanOf(inputValues) : 1), [inputValues]);
   const outSpan = useMemo(() => (outputValues ? spanOf(outputValues) : 1), [outputValues]);
@@ -160,7 +169,8 @@ export function TensorField({
       x: number,
       span: number,
     ) => {
-      if (!mesh || !data) return;
+      if (!mesh) return;
+      if(!data){mesh.count=0;return;}
       const n = Math.min(data.length, along === "z" ? cols : rows);
       mesh.count = n;
       const step = along === "z" ? extent.width / cols : extent.height / rows;
@@ -192,13 +202,11 @@ export function TensorField({
 
   const onMatrixClick = (e: ThreeEvent<MouseEvent>) => {
     e.stopPropagation();
-    const id = e.instanceId;
-    if (id == null || !onPickCell) return;
-    const t = tileMap.current[id];
-    if (!t) return;
-    const r = pickedRow != null && pickedRow >= t.r0 && pickedRow < t.r1 ? pickedRow : t.r0;
-    const c = t.c0;
-    onPickCell(r, c, r * cols + c);
+    if(!onPickCell)return;
+    const p=e.object.parent!.worldToLocal(e.point.clone());
+    const r=Math.floor((.5-(p.y-center[1])/extent.height)*rows);
+    const c=Math.floor((.5+(p.z-center[2])/extent.width)*cols);
+    if(r>=0&&c>=0&&r<rows&&c<cols&&r*cols+c<values.length)onPickCell(r,c,r*cols+c);
   };
   const onOutClick = (e: ThreeEvent<MouseEvent>) => {
     e.stopPropagation();
@@ -215,6 +223,41 @@ export function TensorField({
     onPickCell(r, col, r * cols + col);
   };
 
+  const linkGeometry = useMemo(() => {
+    const count = matrixLinkCount(linkMode, rows, cols, pickedRow, pickedCol);
+    if (linkMode === "selected" || count <= 0 || count > rows * cols) return null;
+    const pairs: [number, number][] = [];
+    if (linkMode === "row" && pickedRow != null) {
+      for (let c = 0; c < cols; c++) pairs.push([pickedRow, c]);
+    } else if (linkMode === "column" && pickedCol != null) {
+      for (let r = 0; r < rows; r++) pairs.push([r, pickedCol]);
+    } else if (linkMode === "filtered") {
+      if (pickedRow != null) for (let c = 0; c < cols; c++) pairs.push([pickedRow, c]);
+      else if (pickedCol != null) for (let r = 0; r < rows; r++) pairs.push([r, pickedCol]);
+    } else if (linkMode === "all") {
+      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) pairs.push([r, c]);
+    }
+    const pos = new Float32Array(pairs.length * 4 * 3);
+    let o = 0;
+    const put = (x: number, y: number, z: number) => {
+      pos[o++] = x;
+      pos[o++] = y;
+      pos[o++] = z;
+    };
+    for (const [r, c] of pairs) {
+      const y = center[1] + (0.5 - (r + 0.5) / rows) * extent.height;
+      const zIn = center[2] + ((c + 0.5) / cols - 0.5) * extent.width;
+      const zOut = center[2] + extent.width / 2 + 0.42;
+      put(center[0] - MATRIX_GAP, center[1], zIn);
+      put(center[0], y, zIn);
+      put(center[0], y, zIn);
+      put(center[0] + MATRIX_GAP, y, zOut);
+    }
+    const geo = new BufferGeometry();
+    geo.setAttribute("position", new Float32BufferAttribute(pos, 3));
+    return geo;
+  }, [linkMode, rows, cols, pickedRow, pickedCol, center, extent]);
+
   const link = useMemo(() => {
     if (pickedRow == null || pickedCol == null) return null;
     const y = center[1] + (0.5 - (pickedRow + 0.5) / rows) * extent.height;
@@ -229,10 +272,29 @@ export function TensorField({
 
   return (
     <group>
+      <mesh name="nav-pick-surface" position={center} rotation={[0,Math.PI/2,0]} onClick={onMatrixClick}
+      userData={{
+        gcNav: {
+          kind: "matrix", count:values.length,
+          id: `matrix/${rows}x${cols}`,
+          rows,
+          cols,
+          center,
+          width: extent.width,
+          height: extent.height,
+          layer: ownerLayer,
+          stage: ownerStage,
+          ownerId,
+        },
+      }}
+    >
+        <planeGeometry args={[extent.width,extent.height]} />
+        <meshBasicMaterial side={DoubleSide} colorWrite={false} depthWrite={false} />
+      </mesh>
       <instancedMesh
         ref={meshRef}
         args={[undefined, undefined, CAP]}
-        onClick={onMatrixClick}
+        raycast={()=>{}}
         frustumCulled={false}
         renderOrder={6}
       >
@@ -247,7 +309,12 @@ export function TensorField({
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
-      {link ? <Line points={link} color="#f8fafc" lineWidth={2} transparent opacity={0.95} /> : null}
+      {linkGeometry ? (
+        <lineSegments geometry={linkGeometry} frustumCulled={false} renderOrder={7}>
+          <lineBasicMaterial color="#e0f2fe" transparent opacity={0.9} />
+        </lineSegments>
+      ) : null}
+      {linkMode === "selected" && link ? <Line points={link} color="#f8fafc" lineWidth={2} transparent opacity={0.95} /> : null}
       <Text position={[center[0] - MATRIX_GAP, center[1] - extent.height / 2 - 0.22, center[2]]} fontSize={0.15} color="#e8eef6" anchorX="center">
         {`Input [${cols}]`}
       </Text>

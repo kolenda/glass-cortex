@@ -2,7 +2,7 @@
  * GC.3.1–3.2 Explorer smoke + screenshots at 1366×768 only (DPR 1).
  */
 import { chromium } from "playwright";
-import { mkdirSync } from "fs";
+import { mkdirSync, unlinkSync } from "fs";
 import { join } from "path";
 
 const base = process.env.GC_URL ?? "http://127.0.0.1:5173";
@@ -112,6 +112,7 @@ function assertLod2(scene, label, layer) {
 }
 
 async function waitStableFrames(page, n = 2) {
+  await page.waitForFunction(()=>window.__gcNav && !window.__gcNav.transition && !window.__gcNav.pending);
   for (let i = 0; i < n; i++) {
     await page.waitForTimeout(120);
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -119,6 +120,9 @@ async function waitStableFrames(page, n = 2) {
 }
 
 async function runFlow(page, shotDir, label) {
+  if (process.env.GC_SHOTS !== "1") {
+    page.screenshot = async () => {};
+  }
   await page.click("text=Explorer");
   await page.waitForSelector(".scene-stage canvas", { timeout: 60_000 });
   await page.fill("#prompt-a", "Once upon a time there was a little dog named Max.");
@@ -142,6 +146,53 @@ async function runFlow(page, shotDir, label) {
   const lod1 = await readScene(page);
   assertLod1(lod1, label);
   await page.screenshot({ path: join(shotDir, "explorer-lod1.png") });
+
+  await page.getByRole("button", { name: "More" }).click();
+  await page.locator("select[aria-label='Pick dimension']").selectOption({ label: "L2 dim 28" });
+  await page.waitForFunction(() => window.__gcSelection?.layer === 2 && window.__gcSelection?.dim === 28);
+  await waitStableFrames(page, 3);
+  const unifiedBefore = await page.evaluate(() => ({
+    epoch: window.__gcCanvasEpoch,
+    cam: window.__gcViewCamera?.position?.slice() ?? null,
+    shells: document.querySelectorAll("[data-testid='unified-shell'] canvas").length,
+  }));
+  for (const id of ["explorer-lod-0", "explorer-lod-1", "explorer-lod-2", "explorer-lod-3", "explorer-lod-4"]) {
+    const box = await page.getByTestId(id).boundingBox();
+    if (!box || box.width < 8 || box.height < 8) throw new Error(`${label}: ${id} is clipped`);
+  }
+  await page.click("text=Fibers");
+  await page.click("text=Attention");
+  await page.waitForSelector("[data-testid='attention-panel']");
+  await page.click("text=Explorer");
+  await waitStableFrames(page, 3);
+  const unifiedAfter = await page.evaluate(() => ({
+    epoch: window.__gcCanvasEpoch,
+    cam: window.__gcViewCamera?.position?.slice() ?? null,
+    sel: window.__gcSelection,
+    mode: window.__gcViewMode,
+    shells: document.querySelectorAll("canvas").length,
+  }));
+  if (unifiedBefore.epoch !== unifiedAfter.epoch || unifiedAfter.shells !== 1) {
+    throw new Error(`${label}: canvas remounted ${JSON.stringify({ unifiedBefore, unifiedAfter })}`);
+  }
+  if (!unifiedBefore.cam || !unifiedAfter.cam) throw new Error(`${label}: camera missing`);
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(unifiedBefore.cam[i] - unifiedAfter.cam[i]) > 1e-4) {
+      throw new Error(`${label}: camera moved ${unifiedBefore.cam} -> ${unifiedAfter.cam}`);
+    }
+  }
+  if (unifiedAfter.sel?.layer !== 2 || unifiedAfter.sel?.dim !== 28 || unifiedAfter.mode !== "explorer") {
+    throw new Error(`${label}: selection lost ${JSON.stringify(unifiedAfter.sel)}`);
+  }
+  await page.locator(".gc-explorer-tree button", { hasText: "Projection" }).first().click();
+  if (!(await page.locator("select[aria-label='Pick dimension']").isVisible())) {
+    await page.getByRole("button", { name: "More" }).click();
+  }
+  await page.locator("select[aria-label='Pick dimension']").selectOption({ label: "L2 dim 28" });
+  await page.waitForFunction(() => {
+    const crumbs = document.querySelector(".gc-breadcrumbs")?.textContent ?? "";
+    return window.__gcSelection?.layer === 2 && window.__gcSelection?.dim === 28 && crumbs.includes("L2") && !crumbs.includes("Projection");
+  });
 
   const blockL0 = page.locator(".gc-explorer-tree button", { hasText: "Block L0" });
   await blockL0.dblclick();
@@ -322,11 +373,187 @@ async function runFlow(page, shotDir, label) {
     throw new Error(`${label}: scene width ratio ${shell.ratio.toFixed(2)} < 0.55`);
   }
 
+  const gc33 = join(process.cwd(), "..", ".gc", "screenshots-gc3.3");
+  mkdirSync(gc33, { recursive: true });
+  for (const name of ["lod1-residual-s.png", "lod3-wo-ranking.png", "lod4-ab-delta.png", "lod1-sensitivity.png", "diff-ranking.png", "lod4-contributions.png"]) {
+    try { unlinkSync(join(gc33, name)); } catch { /* already gone */ }
+  }
+  const prompts = await page.evaluate(() => ({
+    a: document.querySelector("#prompt-a")?.value ?? "",
+    b: document.querySelector("#prompt-b")?.value ?? "",
+    pa: window.__gcLast?.positionA,
+    pb: window.__gcLast?.positionB,
+    na: window.__gcLast?.a?.ids?.length ?? 0,
+    nb: window.__gcLast?.b?.ids?.length ?? 0,
+  }));
+  if (!prompts.a.includes("dog named Max") || !prompts.b.includes("cat named Max")) {
+    throw new Error(`${label}: prompts ${JSON.stringify(prompts)}`);
+  }
+  if (prompts.na < 16 || prompts.nb < 16) {
+    throw new Error(`${label}: expected p=15 in both sequences, lengths ${prompts.na}/${prompts.nb}`);
+  }
+  await page.locator('.token-strip[data-side="A"] .token-chip').nth(15).click();
+  await page.locator('.token-strip[data-side="B"] .token-chip').nth(15).click();
+  await page.waitForFunction(() => {
+    const a = document.querySelector('.token-strip[data-side="A"] .token-chip.active .token-idx')?.textContent;
+    const b = document.querySelector('.token-strip[data-side="B"] .token-chip.active .token-idx')?.textContent;
+    return a === "15" && b === "15";
+  });
+  await page.getByTestId("explorer-lod-1").click();
+  await page.locator(".gc-explorer-tree button", { hasText: "Block L2" }).dblclick();
+  await page.locator(".gc-explorer-tree button", { hasText: "Wo" }).first().click();
+  await page.getByTestId("open-differences").click();
+  await page.locator("select[aria-label='Difference metric']").selectOption("signFlip");
+  await page.locator('input[aria-label="Input index i"]').fill("3");
+  await page.locator('input[aria-label="Output index j"]').fill("28");
+  await page.getByRole("button", { name: "Update" }).click();
+  let diffText = "";
+  const diffStart = Date.now();
+  while (Date.now() - diffStart < 25_000) {
+    diffText = await page.evaluate(() => document.querySelector("[data-testid='difference-panel']")?.innerText ?? "NO PANEL");
+    if (/\d+ hits/.test(diffText) && (await page.locator("[data-testid='diff-used-by']").count()) > 0) break;
+    await page.waitForTimeout(400);
+  }
+  if (!/\d+ hits/.test(diffText)) throw new Error(`${label}: difference status:\n${diffText}`);
+  await page.waitForTimeout(500);
+  await page.evaluate(() => {
+    const buttons = [...document.querySelectorAll("[data-testid='diff-used-by']")];
+    const row = buttons.find((b) => (b.closest("li")?.innerText ?? "").includes("[3]")) ?? buttons[0];
+    row?.click();
+  });
+  try {
+    await page.waitForFunction(() => window.__gcExplorerDetail?.mode === "operation", undefined, { timeout: 15_000 });
+  } catch (err) {
+    const info = await page.evaluate(() => ({
+      detail: window.__gcExplorerDetail,
+      panel: document.querySelector("[data-testid='difference-panel']")?.innerText?.slice(0, 900),
+      mode: window.__gcViewMode,
+    }));
+    throw new Error(`${label}: used-by did not open LOD4 ${JSON.stringify(info)}`);
+  }
+  await page.waitForFunction(() => {
+    const path = document.querySelector("[data-testid='term-path']");
+    return path && !path.getAttribute("data-error");
+  }, undefined, { timeout: 60_000 });
+  await page.waitForFunction(() => (window.__gcExplorer?.detail?.tiles ?? 0) >= 128, undefined, { timeout: 20_000 });
+  const ref = await page.evaluate(() => {
+    const num = (id) => Number(document.querySelector(`[data-testid='${id}']`)?.getAttribute("data-value"));
+    return {
+      xA: num("path-x-a"),
+      xB: num("path-x-b"),
+      w: num("path-w"),
+      cA: num("path-product-a"),
+      cB: num("path-product-b"),
+      yA: num("path-y-a"),
+      yB: num("path-y-b"),
+      flat: window.__gcExplorerDetail?.outputIndex != null && window.__gcExplorerDetail?.termIndex != null
+        ? window.__gcExplorerDetail.outputIndex * 64 + window.__gcExplorerDetail.termIndex
+        : null,
+      term: window.__gcExplorerDetail?.termIndex ?? null,
+      text: document.querySelector("[data-testid='term-path']")?.textContent ?? "",
+    };
+  });
+  const expect = { xA: -0.125008896, xB: 0.0616286248, w: 0.034370482, cA: -0.0042966162, cB: 0.0021182057, yA: -0.2930070162, yB: -0.2598893642 };
+  for (const [k, v] of Object.entries(expect)) {
+    if (!Number.isFinite(ref[k]) || Math.abs(ref[k] - v) > 2e-5) {
+      throw new Error(`${label}: ${k} ${ref[k]} != reference ${v}`);
+    }
+  }
+  if (ref.term !== 3 || ref.flat !== 1795 || !ref.text.includes("W[28,3]")) {
+    throw new Error(`${label}: address ${JSON.stringify(ref)}`);
+  }
+  await page.waitForSelector("[data-testid='value-pin']");
+  await page.evaluate(() => {
+    const col = document.querySelector(".gc-explorer-inspector-col");
+    if (col) col.scrollTop = 0;
+  });
+  await waitStableFrames(page, 2);
+  const woPin = await page.getByTestId("value-pin").boundingBox();
+  if (!woPin || woPin.x + woPin.width > 1366 || woPin.y + woPin.height > 768) {
+    throw new Error(`${label}: Wo table outside viewport ${JSON.stringify(woPin)}`);
+  }
+  const pinBox = await page.getByTestId("value-pin").boundingBox();
+  if (!pinBox || pinBox.x < 0 || pinBox.y < 0 || pinBox.x + pinBox.width > 1366 || pinBox.y + pinBox.height > 768) {
+    throw new Error(`${label}: value table outside the viewport ${JSON.stringify(pinBox)}`);
+  }
+  await page.click("text=← Back");
+  await page.locator("select[aria-label='Difference metric']").selectOption("contribution");
+  await page.getByRole("button", { name: "Update" }).click();
+  await page.waitForFunction(() => [...document.querySelectorAll("[data-testid='diff-hit']")].some((el) => (el.textContent ?? "").includes("Wo[28,3]")), undefined, { timeout: 120_000 });
+  await page.evaluate(() => {
+    const hit = [...document.querySelectorAll("[data-testid='diff-hit']")].find((el) => (el.textContent ?? "").includes("Wo[28,3]"));
+    hit?.click();
+  });
+  await page.waitForFunction(() => window.__gcExplorer?.detail?.mode === "operation", undefined, { timeout: 60_000 });
+  await page.getByTestId("explorer-lod-1").click();
+  await waitStableFrames(page, 2);
+
+  await page.click("text=Explorer");
+  await page.getByTestId("explorer-lod-1").click();
+  await page.locator(".gc-explorer-tree button", { hasText: "Block L2" }).dblclick();
+  await page.locator(".gc-explorer-tree button", { hasText: "Wo" }).first().click();
+  await page.getByTestId("open-matrix-lod3").click();
+  await page.waitForFunction(() => window.__gcExplorer?.detail?.mode === "matrix" && window.__gcExplorer.detail.rows === 64, undefined, { timeout: 20_000 });
+  await page.locator("[data-testid='lod3-links']").selectOption("row");
+  await page.evaluate(() => {
+    const col = document.querySelector(".gc-explorer-inspector-col");
+    if (col) col.scrollTop = 0;
+  });
+  await waitStableFrames(page, 2);
+  await page.screenshot({ path: join(gc33, "lod3-row.png"), fullPage: false });
+
+  await page.getByTestId("open-differences").click();
+  await page.locator("select[aria-label='Difference metric']").selectOption("contribution");
+  await page.locator("select[aria-label='Difference scope']").selectOption("model");
+  await page.locator('input[aria-label="Input index i"]').fill("");
+  await page.locator('input[aria-label="Output index j"]').fill("");
+  await page.locator("input[aria-label='Relative within tensor']").check();
+  await page.getByRole("button", { name: "Update" }).click();
+  await page.waitForFunction(() => {
+    const hit = document.querySelector("[data-testid='diff-hit']");
+    const status = document.querySelector("[data-testid='difference-panel']")?.textContent ?? "";
+    return hit && !status.includes("Ranking");
+  }, undefined, { timeout: 180_000 });
+  await page.evaluate(() => {
+    const col = document.querySelector(".gc-explorer-inspector-col");
+    if (col) col.scrollTop = 0;
+  });
+  await waitStableFrames(page, 2);
+  await page.screenshot({ path: join(gc33, "diff-relative.png"), fullPage: false });
+
+  await page.locator("select[aria-label='Difference metric']").selectOption("probability");
+  await page.locator("input[aria-label='Relative within tensor']").uncheck();
+  await page.getByRole("button", { name: "Update" }).click();
+  await page.waitForFunction(() => {
+    const text = document.querySelector("[data-testid='diff-hit']")?.textContent ?? "";
+    const status = document.querySelector("[data-testid='difference-panel']")?.textContent ?? "";
+    return text.includes("Token probability") && !status.includes("Ranking");
+  }, undefined, { timeout: 60_000 });
+  await page.evaluate(() => {
+    const col = document.querySelector(".gc-explorer-inspector-col");
+    if (col) col.scrollTop = 0;
+  });
+  await waitStableFrames(page, 2);
+  await page.screenshot({ path: join(gc33, "diff-probs.png"), fullPage: false });
+
   await page.click("text=Fibers");
   await page.click("button.primary");
   await page.waitForFunction(() => window.__gcLast?.ok, undefined, { timeout: 180_000 });
   await page.waitForFunction(() => window.__gcLast?.sensitivityReady === true, undefined, { timeout: 300_000 });
-  await waitStableFrames(page, 2);
+  if (!(await page.locator("select[aria-label='Pick dimension']").isVisible())) {
+    await page.getByRole("button", { name: "More" }).click();
+  }
+  await page.locator("select[aria-label='Pick dimension']").selectOption({ label: "L2 dim 28" });
+  await page.waitForFunction(() => window.__gcSelection?.layer === 2 && window.__gcSelection?.dim === 28);
+  await page.getByTestId("explorer-lod-1").click();
+  await waitStableFrames(page, 3);
+  const synced = await page.evaluate(() => ({
+    sel: window.__gcSelection,
+    crumbs: document.querySelector(".gc-breadcrumbs")?.textContent ?? "",
+  }));
+  if (synced.sel?.layer !== 2 || synced.sel?.dim !== 28 || synced.crumbs.includes("Projection")) {
+    throw new Error(`${label}: selection out of sync ${JSON.stringify(synced)}`);
+  }
   await page.screenshot({ path: join(shotDir, "fibers-after-explorer.png") });
   const fibersPx = await page.evaluate(() => {
     const c = document.querySelector(".scene-stage canvas");

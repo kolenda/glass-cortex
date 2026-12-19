@@ -203,7 +203,7 @@ export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): Explor
     for (const n of nodes) {
       if (n.kind === "group" && n.layer !== undefined) continue;
       const p = ioNodePosition(n, spacingX, nav);
-      addPick(n.id, p, true, undefined, false);
+      if(n.parentId && nav.detail?.ownerId!==n.id) addPick(n.id, p, true, SOLID_HALF.lod1);
     }
     for (const e of graph.edges) {
       if (!nodes.find((x) => x.id === e.from) || !nodes.find((x) => x.id === e.to)) continue;
@@ -249,9 +249,11 @@ export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): Explor
   }
 
   let detailAnchor: [number, number, number] | null = null;
-  if (nav.detail && nav.detail.mode !== "none" && nav.expandedLayer !== null) {
-    const cx = shiftedPanelX(nav.expandedLayer, spacingX, nav);
-    const anchorV = stageWorld(detailStageFromOwner(nav.detail.ownerId), cx);
+  if (nav.detail && nav.detail.mode !== "none") {
+    const cx = shiftedPanelX(nav.expandedLayer ?? 2, spacingX, nav);
+    const owner = nodeById(graph,nav.detail.ownerId);
+    const anchorV = owner && owner.layer === undefined ? ioNodePosition(owner,spacingX,nav)
+      : stageWorld(detailStageFromOwner(nav.detail.ownerId), cx);
     detailAnchor = [anchorV.x, anchorV.y, anchorV.z];
     const rows = nav.detail.rows ?? (nav.detail.mode === "operation" ? (nav.operationTrace?.terms?.length ?? 64) : 64);
     const cols = nav.detail.cols ?? (nav.detail.mode === "operation" ? 1 : 64);
@@ -350,14 +352,14 @@ function ioNodePosition(n: ModelNode, spacingX: number, nav: ExplorerNav): Vecto
   if (n.parentId === "input") {
     const base = lod0World("input", spacingX);
     const idx = ["input/text", "input/tokenizer", "input/ids"].indexOf(n.id);
-    return new Vector3(base.x + 0.35 * spacingX, (idx - 1) * 0.22, 0);
+    return new Vector3(base.x + 0.35 * spacingX, (idx - 1) * 0.62, 0);
   }
   if (n.parentId === "embedding") return lod0World("embedding", spacingX).add(new Vector3(0, 0.15, 0));
   if (n.parentId === "output") {
     const base = lod0World("output", spacingX);
     const order = ["output/final_rms", "output/projection", "output/logits", "output/softmax", "output/prediction"];
     const i = order.indexOf(n.id);
-    return new Vector3(base.x + (i - 2) * 0.28 * spacingX, 0, 0);
+    return new Vector3(base.x + 0.3 * spacingX, (2-i)*0.64, 0);
   }
   if (n.layer !== undefined) return new Vector3(shiftedPanelX(n.layer, spacingX, nav), 0, 0);
   return lod0World(n.id, spacingX);

@@ -1,4 +1,4 @@
-import { f32, fp32Cos, fp32Exp, fp32Pow, fp32Sin, fp32Sqrt } from "./fp32";
+import { f32, fp32Cos, fp32Exp, fp32Pow, fp32Sin, fp32Sqrt, linearTerm } from "./fp32";
 import { softmaxDistribution } from "./distribution";
 import { MODEL_DIMS } from "./operationGraph";
 import {
@@ -58,7 +58,7 @@ export function linearRowTrace(
   const operands: TraceOperand[] = [];
   const steps: TraceStep[] = [];
   for (let i = 0; i < inDim; i++) {
-    const prod = f32(f32(wTile[i]) * f32(x[i]));
+    const prod = linearTerm(x[i], wTile[i]);
     terms.push(prod);
     sum = f32(sum + prod);
     prefixes.push(sum);
@@ -341,7 +341,16 @@ export function swigluTrace(snap: PositionSnapshot, layer: number, index: number
 
 export function embeddingTrace(snap: PositionSnapshot, session: SessionInfo, p: number, dim: number): OperationTrace {
   const captured = readScalar(snap, 0, 0, dim);
-  const tokenId = session.ids[p] ?? 0;
+  if (p < 0 || p >= session.ids.length) {
+    return {
+      resultRef: { layer: 0, stage: 0, index: dim },
+      resultValue: NaN,
+      operands: [],
+      steps: [],
+      error: "missing token id for embedding",
+    };
+  }
+  const tokenId = session.ids[p];
   const label = session.tokenLabels[p] ?? `#${tokenId}`;
   return {
     resultRef: { layer: 0, stage: 0, index: dim },

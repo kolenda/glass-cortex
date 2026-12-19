@@ -353,6 +353,172 @@ KvSlicePayload read_kv_slice_cpp(double sessionId, int layer, int kind, int kvHe
     return out;
 }
 
+struct TxPayload {
+    int ok = 0;
+    int mutated = 0;
+    std::string error;
+};
+
+struct LogitsPayload {
+    std::vector<float> values;
+    std::string error;
+};
+
+struct SessionViewPayload {
+    int nTokens = 0;
+    int kvCapacity = 0;
+    int pending = 0;
+    int vocabSize = 0;
+    std::vector<int> ids;
+    std::string error;
+};
+
+struct KvHashPayload {
+    double hash = 0;
+    int bytes = 0;
+    std::string error;
+};
+
+static GcSession* find_session(double sessionId, std::string* error) {
+    auto it = g_wasm_sessions.find((uint64_t)sessionId);
+    if (it == g_wasm_sessions.end()) {
+        if (error) *error = "unknown session";
+        return nullptr;
+    }
+    return &it->second;
+}
+
+SessionPayload open_session_ids_cpp(const std::vector<int>& ids) {
+    SessionPayload out;
+    GcSession session{};
+    int last = 0;
+    char err[256]{};
+    if (glasscortex_open_session_ids(ids.data(), (int)ids.size(), &session, &last, err, sizeof err) != 0) {
+        out.error = err;
+        return out;
+    }
+    out.sessionId = (double)session.session_id;
+    out.schemaVersion = session.schema_version;
+    out.nTokens = session.n_tokens;
+    out.ids.assign(session.ids, session.ids + session.n_tokens);
+    g_wasm_sessions[session.session_id] = session;
+    return out;
+}
+
+TxPayload session_propose_cpp(double sessionId, int tokenId) {
+    TxPayload out;
+    std::string missing;
+    GcSession* session = find_session(sessionId, &missing);
+    if (!session) {
+        out.error = missing;
+        return out;
+    }
+    char err[256]{};
+    if (glasscortex_session_propose(session, tokenId, err, sizeof err) != 0) {
+        out.error = err;
+        return out;
+    }
+    out.ok = 1;
+    return out;
+}
+
+TxPayload session_commit_cpp(double sessionId, int tokenId) {
+    TxPayload out;
+    std::string missing;
+    GcSession* session = find_session(sessionId, &missing);
+    if (!session) {
+        out.error = missing;
+        return out;
+    }
+    char err[256]{};
+    if (glasscortex_session_commit(session, tokenId, err, sizeof err) != 0) {
+        out.ok = 0;
+        out.mutated = 0;
+        out.error = err;
+        return out;
+    }
+    out.ok = 1;
+    out.mutated = 0;
+    return out;
+}
+
+void session_abort_cpp(double sessionId) {
+    GcSession* session = find_session(sessionId, nullptr);
+    if (!session) return;
+    glasscortex_session_abort(session);
+}
+
+TxPayload session_uncommit_cpp(double sessionId) {
+    TxPayload out;
+    std::string missing;
+    GcSession* session = find_session(sessionId, &missing);
+    if (!session) {
+        out.error = missing;
+        return out;
+    }
+    char err[256]{};
+    if (glasscortex_session_uncommit(session, err, sizeof err) != 0) {
+        out.error = err;
+        return out;
+    }
+    out.ok = 1;
+    return out;
+}
+
+LogitsPayload session_end_logits_cpp(double sessionId) {
+    LogitsPayload out;
+    std::string missing;
+    GcSession* session = find_session(sessionId, &missing);
+    if (!session) {
+        out.error = missing;
+        return out;
+    }
+    if (session->vocab_size < 1 || !session->end_logits) {
+        out.error = "end logits missing";
+        return out;
+    }
+    out.values.resize((size_t)session->vocab_size);
+    char err[256]{};
+    int n = glasscortex_session_end_logits(session, out.values.data(), out.values.size(), err, sizeof err);
+    if (n < 0) {
+        out.values.clear();
+        out.error = err;
+        return out;
+    }
+    return out;
+}
+
+SessionViewPayload session_view_cpp(double sessionId) {
+    SessionViewPayload out;
+    std::string missing;
+    GcSession* session = find_session(sessionId, &missing);
+    if (!session) {
+        out.error = missing;
+        return out;
+    }
+    out.nTokens = session->n_tokens;
+    out.kvCapacity = session->kv_capacity;
+    out.pending = session->pending;
+    out.vocabSize = session->vocab_size;
+    if (session->ids && session->n_tokens > 0) {
+        out.ids.assign(session->ids, session->ids + session->n_tokens);
+    }
+    return out;
+}
+
+KvHashPayload session_kv_hash_cpp(double sessionId) {
+    KvHashPayload out;
+    std::string missing;
+    GcSession* session = find_session(sessionId, &missing);
+    if (!session) {
+        out.error = missing;
+        return out;
+    }
+    out.hash = (double)glasscortex_session_kv_hash(session);
+    out.bytes = glasscortex_session_kv_bytes(session);
+    return out;
+}
+
 double fp32_op_cpp(const std::string& op, double a, double b) {
     float x = (float)a;
     float y = (float)b;
@@ -385,7 +551,19 @@ EMSCRIPTEN_BINDINGS(glasscortex) {
     emscripten::function("runPrompt", &run_prompt_cpp);
     emscripten::function("analyzePrompt", &analyze_prompt_cpp);
     emscripten::function("openSession", &open_session_cpp);
+    emscripten::function("openSessionIds", &open_session_ids_cpp);
     emscripten::function("closeSession", &close_session_cpp);
+    emscripten::function("sessionPropose", &session_propose_cpp);
+    emscripten::function("sessionCommit", &session_commit_cpp);
+    emscripten::function("sessionAbort", &session_abort_cpp);
+    emscripten::function("sessionUncommit", &session_uncommit_cpp);
+    emscripten::function("sessionEndLogits", &session_end_logits_cpp);
+    emscripten::function("sessionView", &session_view_cpp);
+    emscripten::function("sessionKvHash", &session_kv_hash_cpp);
+    emscripten::function("sessionLimit", +[]() { return glasscortex_session_limit(); });
+    emscripten::function("forwardCount", +[]() { return glasscortex_forward_count(); });
+    emscripten::function("kvRestoreCount", +[]() { return glasscortex_kv_restore_count(); });
+    emscripten::function("liveSessionCount", +[]() { return (int)g_wasm_sessions.size(); });
     emscripten::function("capturePosition", &capture_position_cpp);
     emscripten::function("getTensorCatalog", &get_tensor_catalog_cpp);
     emscripten::function("readWeightTile", &read_weight_tile_cpp);
@@ -489,4 +667,26 @@ EMSCRIPTEN_BINDINGS(glasscortex) {
         .field("rows", &KvSlicePayload::rows)
         .field("cols", &KvSlicePayload::cols)
         .field("error", &KvSlicePayload::error);
+
+    emscripten::value_object<TxPayload>("TxPayload")
+        .field("ok", &TxPayload::ok)
+        .field("mutated", &TxPayload::mutated)
+        .field("error", &TxPayload::error);
+
+    emscripten::value_object<LogitsPayload>("LogitsPayload")
+        .field("values", &LogitsPayload::values)
+        .field("error", &LogitsPayload::error);
+
+    emscripten::value_object<SessionViewPayload>("SessionViewPayload")
+        .field("nTokens", &SessionViewPayload::nTokens)
+        .field("kvCapacity", &SessionViewPayload::kvCapacity)
+        .field("pending", &SessionViewPayload::pending)
+        .field("vocabSize", &SessionViewPayload::vocabSize)
+        .field("ids", &SessionViewPayload::ids)
+        .field("error", &SessionViewPayload::error);
+
+    emscripten::value_object<KvHashPayload>("KvHashPayload")
+        .field("hash", &KvHashPayload::hash)
+        .field("bytes", &KvHashPayload::bytes)
+        .field("error", &KvHashPayload::error);
 }

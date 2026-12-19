@@ -284,10 +284,23 @@ export function cloneSettings(s: RenderSettings): RenderSettings {
   return structuredClone(s);
 }
 
+/** XY panels with zero fan and zero Z stagger read as one wall, not five YZ slabs. */
+export function isDegenerateWallLayout(s: RenderSettings): boolean {
+  if (s.panels.parallelLayers !== false) return false;
+  const flat = s.panels.rotationsDeg.every((deg) => Math.abs(deg) < 0.5);
+  return flat && Math.abs(s.panels.zDelta) < 1e-6;
+}
+
 export function normalizePanelLayout(s: RenderSettings): void {
-  if (s.panels.parallelLayers === false) return;
+  if (s.panels.parallelLayers === false && !isDegenerateWallLayout(s)) return;
   s.panels.parallelLayers = true;
   s.panels.rotationsDeg = [0, 0, 0, 0, 0];
+}
+
+export function normalizeCameraForParallel(s: RenderSettings): void {
+  if (!s.camera.useManual && s.camera.yawDeg === 0 && s.panels.parallelLayers) {
+    s.camera.yawDeg = DEFAULT_RENDER_SETTINGS.camera.yawDeg;
+  }
 }
 
 export function validateImport(raw: unknown): RenderSettings | null {
@@ -296,10 +309,8 @@ export function validateImport(raw: unknown): RenderSettings | null {
   const ver = o.version;
   if (ver !== 1 && ver !== RENDER_SETTINGS_VERSION) return null;
   const merged = mergeSettings(DEFAULT_RENDER_SETTINGS, o as Partial<RenderSettings>);
-  if (!merged.camera.useManual && merged.camera.yawDeg === 0 && merged.panels.parallelLayers) {
-    merged.camera.yawDeg = DEFAULT_RENDER_SETTINGS.camera.yawDeg;
-  }
-  if (merged.panels.parallelLayers !== false) normalizePanelLayout(merged);
+  normalizePanelLayout(merged);
+  normalizeCameraForParallel(merged);
   merged.version = RENDER_SETTINGS_VERSION;
   return merged;
 }

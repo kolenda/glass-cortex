@@ -150,8 +150,7 @@ function FiberPass({
 }) {
   const meshRef = useRef<Mesh>(null);
   useEffect(() => writeInstances(geometry, fibers), [geometry, fibers]);
-  if (fibers.length === 0) return null;
-  return <mesh ref={meshRef} geometry={geometry} material={material} frustumCulled={false} />;
+  return <mesh ref={meshRef} geometry={geometry} material={material} frustumCulled={false} visible={fibers.length > 0} />;
 }
 
 export function FiberInstancedRenderer({
@@ -159,14 +158,20 @@ export function FiberInstancedRenderer({
   animate,
   segmentCount = FIBER_SEGMENTS,
   onVisibleCount,
+  capacity: capacityProp,
+  preMapped = false,
+  palette = "sensitivity",
 }: {
   fibers: FiberVisual[];
   animate: boolean;
   segmentCount?: number;
   onVisibleCount?: (n: number) => void;
+  capacity?: number;
+  preMapped?: boolean;
+  palette?: "sensitivity" | "residual";
 }) {
   const { size, gl } = useThree();
-  const capacity = Math.max(fibers.length, 1);
+  const capacity = Math.max(capacityProp ?? fibers.length, 1);
   const geoO = useMemo(() => buildGeometry(capacity, segmentCount), [capacity, segmentCount]);
   const geoS = useMemo(() => buildGeometry(capacity, segmentCount), [capacity, segmentCount]);
   const geoB = useMemo(() => buildGeometry(capacity, segmentCount), [capacity, segmentCount]);
@@ -184,6 +189,12 @@ export function FiberInstancedRenderer({
   useEffect(() => {
     onVisibleCount?.(fibers.length);
   }, [fibers.length, onVisibleCount]);
+
+  useEffect(() => {
+    if (fibers.length > capacity) {
+      console.warn(`fiber count ${fibers.length} exceeds capacity ${capacity}`);
+    }
+  }, [fibers.length, capacity]);
 
   useFrame((state) => {
     const rs = getRenderSettings();
@@ -203,6 +214,19 @@ export function FiberInstancedRenderer({
     applyProfileUniforms(matO, ff.overview, rs);
     applyProfileUniforms(matS, ff.selection, rs);
     applyProfileUniforms(matB, ff.background, rs);
+    if (preMapped) {
+      matO.uniforms.uMapping.value = 0;
+      matS.uniforms.uMapping.value = 0;
+      matB.uniforms.uMapping.value = 0;
+    }
+    if (palette === "residual") {
+      const pos = linear("#2dd4bf");
+      const neg = linear("#fbbf24");
+      for (const m of [matO, matS, matB]) {
+        m.uniforms.uColNormalPos.value.copy(pos);
+        m.uniforms.uColNormalNeg.value.copy(neg);
+      }
+    }
 
     for (const m of [matO, matS, matB]) {
       m.uniforms.uTime.value = state.clock.elapsedTime;

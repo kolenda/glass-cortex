@@ -49,7 +49,8 @@ assert.ok(tolOk(refSilu(0.5), refSilu(0.5)));
   const desc = Array.from({ length: GC_INSPECTION_DESC_COUNT }, (_, i) => {
     const layer = i < 90 ? Math.floor(i / 18) : -1;
     const stage = i < 90 ? i % 18 : 18 + (i - 90);
-    return { stage, layer, head: -1, offsetFloats: i * 64, rows: 8, cols: 8, rank: 2 };
+    const attention = stage === 7 || stage === 8;
+    return { stage, layer, head: -1, offsetFloats: i * 64, rows: 8, cols: attention ? 4 : 8, rank: 2 };
   });
   const snap = {
     sessionId: 1,

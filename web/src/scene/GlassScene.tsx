@@ -10,8 +10,6 @@ import {
   AmbientLight,
   Color,
   DirectionalLight,
-  Fog,
-  Vector3,
 } from "three";
 import { CameraExportBridge } from "./CameraExport";
 import type { RunResult } from "../worker/types";
@@ -22,23 +20,28 @@ import {
   mapFibersToVisual,
 } from "../visual/mapping";
 import { sceneFocus } from "./layoutRuntime";
-import { diagnosticView, frameOrtho, framePerspectiveCamera, frameSubjectPerspective } from "./cameraFit";
+import { diagnosticView, frameOrtho, framePerspectiveCamera } from "./cameraFit";
 import { FiberInstancedRenderer } from "./FiberInstancedRenderer";
 import { GlassPanels } from "./GlassPanels";
 import { ComponentField } from "./ComponentField";
 import { GlassFloor } from "./GlassFloor";
 import { SelectionRing } from "./SelectionRing";
-import { ExplorerScene3D, explorerCameraTarget } from "./ExplorerScene3D";
-import { useExplorerSemanticZoom } from "./useExplorerNavigation";
-import { aabbCorners, buildExplorerLayout, explorerPanelCorners } from "./explorerLayout3d";
-import { buildModelGraph, type ModelNode } from "../inspection/modelGraph";
+import { ExplorerScene3D } from "./ExplorerScene3D";
+import { type ModelNode } from "../inspection/modelGraph";
 import type { PositionSnapshot } from "../inspection/types";
 import type { ExplorerDetailPath } from "./explorerNavTypes";
 import type { OperationTrace } from "../inspection/operationTrace";
-import { explorerViewCamera, markExplorerCameraFit, releaseExplorerCameraFit } from "./explorerZoom";
+import { NavigationRig, type SemanticCommand } from "./NavigationRig";
+import { NavigationDiagnosticGraphics } from "../navigation/NavigationDiagnosticGraphics";
+import { NavigationCameraRecorder } from "../navigation/NavigationCameraRecorder";
 import type { DataSide, SceneSelection, ViewMode } from "./sceneTypes";
 import { getRenderSettings, renderSettingsStore } from "../render/renderSettingsStore";
 import { sceneStats } from "../render/sceneStats";
+import {
+  collectStaticGpuDiagnostics,
+  gpuDiagnostics,
+  updateGpuDiagnosticsPerf,
+} from "../render/gpuDiagnostics";
 
 export type { DataSide, SceneSelection, ViewMode } from "./sceneTypes";
 
@@ -52,8 +55,10 @@ type ExplorerOverlay = {
   fitToken: number;
   detail: ExplorerDetailPath | null;
   operationTrace: OperationTrace | null;
+  operationTraceB?: OperationTrace | null;
   snapA: PositionSnapshot | null;
   snapB: PositionSnapshot | null;
+  embeddingRow?:number;
   inspectPositionA: number;
   inspectPositionB: number;
   matrixPickedFlat: number | null;
@@ -62,6 +67,9 @@ type ExplorerOverlay = {
   matrixWeightA: Float32Array | null;
   matrixWeightB: Float32Array | null;
   matrixWeightShape: { rows: number; cols: number } | null;
+  linkMode?: import("./matrixLinks").MatrixLinkMode;
+  encoding?: "structure" | "activations" | "weights";
+  deltaAvailable?: boolean;
 };
 
 type Props = {
@@ -79,6 +87,7 @@ type Props = {
   minAbs: number;
   fiberAnimate: boolean;
   cameraResetToken: number;
+  onSemantic?: (cmd: SemanticCommand) => void;
 };
 
 function sensitivityFor(
@@ -132,84 +141,6 @@ function Environment() {
 }
 
 const ortho = diagnosticView(window.location.search);
-
-function ExplorerZoomBridge({ explorer }: { explorer: ExplorerOverlay }) {
-  useExplorerSemanticZoom(
-    true,
-    explorer.expandedLayer,
-    explorer.lod,
-    explorer.onLodChange ?? (() => {}),
-    explorer.detail?.mode === "matrix" || explorer.detail?.mode === "operation",
-  );
-  return null;
-}
-
-function ExplorerCameraFit({
-  explorer,
-  fitToken,
-}: {
-  explorer: ExplorerOverlay;
-  fitToken: number;
-}) {
-  const { camera, controls, size } = useThree();
-  useFrame(() => {
-    const tgt = controls && "target" in controls ? (controls as { target: { x: number; y: number; z: number } }).target : null;
-    explorerViewCamera.current = {
-      position: [camera.position.x, camera.position.y, camera.position.z],
-      target: tgt ? [tgt.x, tgt.y, tgt.z] : [0, 0, 0],
-    };
-  });
-  useEffect(() => {
-    if (!(camera instanceof PerspectiveCamera)) return;
-    const restore = explorerViewCamera.restore;
-    if (restore) {
-      explorerViewCamera.restore = null;
-      markExplorerCameraFit();
-      camera.position.set(restore.position[0], restore.position[1], restore.position[2]);
-      const ctl = controls as
-        | { target: { set: (x: number, y: number, z: number) => void }; update?: () => void }
-        | null;
-      if (ctl && "target" in ctl) {
-        ctl.target.set(restore.target[0], restore.target[1], restore.target[2]);
-        ctl.update?.();
-      }
-      camera.lookAt(restore.target[0], restore.target[1], restore.target[2]);
-      const frame = requestAnimationFrame(() => releaseExplorerCameraFit());
-      return () => cancelAnimationFrame(frame);
-    }
-    markExplorerCameraFit();
-    const nav = {
-      lod: explorer.lod,
-      expandedLayer: explorer.expandedLayer,
-      detail: explorer.detail,
-      operationTrace: explorer.operationTrace,
-    };
-    const layout = buildExplorerLayout(buildModelGraph(), nav);
-    const target = new Vector3(layout.focusCenter.x, layout.focusCenter.y, layout.focusCenter.z);
-    const corners =
-      explorer.lod === 1
-        ? explorerPanelCorners(nav)
-        : aabbCorners(layout.sceneBounds.min, layout.sceneBounds.max);
-    const padding = explorer.detail && explorer.detail.mode !== "none"
-      ? 0.96
-      : explorer.lod === 2
-        ? 0.78
-        : explorer.lod === 0
-          ? 0.9
-          : getRenderSettings().camera.autoFitPadding;
-    frameSubjectPerspective(camera, size.width / Math.max(size.height, 1), target, corners, padding);
-    const ctl = controls as
-      | { target: { set: (x: number, y: number, z: number) => void }; update?: () => void }
-      | null;
-    if (ctl && "target" in ctl) {
-      ctl.target.set(target.x, target.y, target.z);
-      ctl.update?.();
-    }
-    const frame = requestAnimationFrame(() => releaseExplorerCameraFit());
-    return () => cancelAnimationFrame(frame);
-  }, [fitToken, explorer.lod, explorer.expandedLayer, explorer.detail, explorer.operationTrace, camera, controls, size.width, size.height]);
-  return null;
-}
 
 function SceneContent(props: Props) {
   const layoutRev = useSyncExternalStore(
@@ -265,28 +196,14 @@ function SceneContent(props: Props) {
     [props.sideA, props.sideB, props.dataSide, props.selection, edges, layoutRev],
   );
 
-  const target = useMemo(() => {
-    if (props.explorer) {
-      const t = explorerCameraTarget(
-        props.explorer.lod,
-        props.explorer.expandedLayer,
-        props.explorer.selectedNodeId,
-        props.explorer.detail,
-        props.explorer.operationTrace,
-      );
-      return { x: t[0], y: t[1], z: t[2] };
-    }
-    return sceneFocus();
-  }, [layoutRev, props.explorer]);
-
   return (
     <>
+      <NavigationCameraRecorder />
       <Environment />
       {!ortho && <GlassFloor />}
       {props.explorer ? (
         <>
-          <ExplorerZoomBridge explorer={props.explorer} />
-          <ExplorerCameraFit explorer={props.explorer} fitToken={props.explorer.fitToken} />
+
           <ExplorerScene3D
             lod={props.explorer.lod}
             expandedLayer={props.explorer.expandedLayer}
@@ -299,6 +216,7 @@ function SceneContent(props: Props) {
             dataSide={props.dataSide}
             detail={props.explorer.detail}
             operationTrace={props.explorer.operationTrace}
+            operationTraceB={props.explorer.operationTraceB}
             snapA={props.explorer.snapA}
             snapB={props.explorer.snapB}
             inspectPositionA={props.explorer.inspectPositionA}
@@ -309,6 +227,21 @@ function SceneContent(props: Props) {
             matrixWeightA={props.explorer.matrixWeightA}
             matrixWeightB={props.explorer.matrixWeightB}
             matrixWeightShape={props.explorer.matrixWeightShape}
+            sensitivityFibers={
+              !ortho &&
+              props.viewMode === "fibers" &&
+              props.explorer.lod === 1 &&
+              (!props.explorer.detail || props.explorer.detail.mode === "none")
+                ? fibers
+                : []
+            }
+            fiberAnimate={props.fiberAnimate}
+            residualSelection={props.selection}
+            onSelectResidual={props.onSelect}
+            linkMode={props.explorer.linkMode}
+            encoding={props.explorer.encoding}
+            attentionHead={props.attentionHead}
+            deltaAvailable={props.explorer.deltaAvailable ?? !!(props.explorer.snapA && props.explorer.snapB)}
           />
         </>
       ) : (
@@ -333,12 +266,29 @@ function SceneContent(props: Props) {
           ) : null}
         </>
       )}
+      {props.explorer && props.onSemantic && !ortho ? (
+        <>
+          <NavigationRig
+            lod={props.explorer.lod}
+            expandedLayer={props.explorer.expandedLayer}
+            detail={props.explorer.detail}
+            fitToken={props.explorer.fitToken}
+            embeddingRow={props.explorer.embeddingRow}
+            resetToken={props.cameraResetToken}
+            loaded={props.dataSide==="B"?!!props.explorer.snapB:!!props.explorer.snapA}
+            selected={props.explorer.selectedNodeId}
+            onSemantic={props.onSemantic}
+          />
+          <NavigationDiagnosticGraphics />
+        </>
+      ) : null}
       {!ortho && <OrbitControls
         makeDefault
-        target={[target.x, target.y, target.z]}
-        minDistance={3}
-        maxDistance={200}
-        enableDamping
+        mouseButtons={{LEFT:0,MIDDLE:2,RIGHT:2}}
+        minDistance={0.5}
+        maxDistance={800}
+        enableZoom={false}
+        enableDamping={false}
         dampingFactor={0.06}
       />}
     </>
@@ -371,7 +321,11 @@ function CameraFraming({ resetToken, disabled }: { resetToken: number; disabled?
 
 function RenderStatsCollector() {
   const { gl, size } = useThree();
-  useFrame((state, delta) => {
+  useFrame((_state, delta) => {
+    const overlayStats = getRenderSettings().showStats;
+    const gpuSample = gpuDiagnostics.sampling;
+    if (!overlayStats && !gpuSample) return;
+
     sceneStats.fps = 1 / Math.max(delta, 1e-6);
     sceneStats.frameMs = delta * 1000;
     sceneStats.drawCalls = gl.info.render.calls;
@@ -379,7 +333,14 @@ function RenderStatsCollector() {
     sceneStats.pixelRatio = gl.getPixelRatio();
     sceneStats.width = size.width;
     sceneStats.height = size.height;
-    if (!sceneStats.gpu && gl.getContext()) {
+
+    if (gpuSample) {
+      collectStaticGpuDiagnostics(gl);
+      updateGpuDiagnosticsPerf(gl, delta);
+      if (gpuDiagnostics.renderer !== "unavailable") {
+        sceneStats.gpu = gpuDiagnostics.renderer;
+      }
+    } else if (!sceneStats.gpu && gl.getContext()) {
       const ext = gl.getContext().getExtension("WEBGL_debug_renderer_info");
       if (ext) {
         sceneStats.gpu = gl.getContext().getParameter(ext.UNMASKED_RENDERER_WEBGL) as string;
@@ -399,7 +360,10 @@ function ToneMappingSync() {
 }
 
 export function GlassScene(props: Props & { cameraResetToken: number }) {
-  const gcProbe = new URLSearchParams(window.location.search).has("gcProbe");
+  useEffect(() => {
+    const w = window as Window & { __gcCanvasEpoch?: number };
+    w.__gcCanvasEpoch = (w.__gcCanvasEpoch ?? 0) + 1;
+  }, []);
   const [dpr, setDpr] = useState(() => {
     const rs = getRenderSettings();
     return Math.min(rs.pixelRatio || 1, rs.pixelRatioMax);
@@ -426,20 +390,20 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
       orthographic={!!ortho}
       camera={ortho ? { manual: true } : { position: [0, 1.5, 14], fov: 19 }}
       dpr={dpr}
-      onPointerMissed={() => props.onSelect(null)}
+      onPointerMissed={() => {if(!props.explorer)props.onSelect(null)}}
       gl={{
         antialias: true,
         alpha: false,
         powerPreference: "high-performance",
         toneMapping: NoToneMapping,
-        preserveDrawingBuffer: gcProbe,
+        preserveDrawingBuffer: true,
       }}
       onCreated={({ gl }) => {
         gl.outputColorSpace = SRGBColorSpace;
         gl.toneMapping = NoToneMapping;
       }}
     >
-      <CameraFraming resetToken={props.cameraResetToken} disabled={!!props.explorer} />
+      <CameraFraming resetToken={props.cameraResetToken} disabled={!!props.explorer && !ortho} />
       <CameraExportBridge />
       <ToneMappingSync />
       <RenderStatsCollector />

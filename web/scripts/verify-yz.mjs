@@ -16,7 +16,7 @@ try {
     } else {
       await page.goto(base + (view === "default" ? "" : "/?ortho=" + view));
       await page.locator("button.primary").click();
-      await page.waitForFunction(() => window.__gcLast?.ok);
+      await page.waitForFunction(() => window.__gcLast?.ok && window.__gcLast.sensitivityReady);
       // Resolve the dev server's actual R3F instance without shipping debug hooks.
       await page.evaluate(async () => {
         const source = await (await fetch("/src/scene/GlassScene.tsx")).text();
@@ -35,7 +35,9 @@ try {
       return points === 640 && count === n;
     }, expected);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.screenshot({path:fileURLToPath(new URL("../../.gc/yz-" + view + ".png",import.meta.url))});
+    if (process.env.GC_SHOTS === "1") {
+      await page.screenshot({path:fileURLToPath(new URL("../../.gc/yz-" + view + ".png",import.meta.url))});
+    }
     const result = await page.evaluate(async view => {
       const { scene, camera, gl } = window.readScene();
       const { sensAt } = await import("/src/sensitivity.ts");
@@ -44,7 +46,7 @@ try {
       scene.updateMatrixWorld(true);
       const points = [], panels = [], ribbons = [], samples = [];
       scene.traverse(o => {
-        if (o.geometry?.type === "BoxGeometry") panels.push(o);
+        if (o.userData.gcNav?.kind === "panel" && o.geometry?.type === "BoxGeometry") panels.push(o);
         if (o.isInstancedMesh) points.push(o);
         if (o.geometry?.attributes.iStyle) ribbons.push(o);
       });

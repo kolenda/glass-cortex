@@ -1,3 +1,13 @@
+import { linearTerm } from "./fp32.ts";
+
+function headFromFlatIndex(i: number): { h: number; d: number } {
+  return { h: Math.floor(i / 8), d: i % 8 };
+}
+
+function kvHeadForQueryHead(h: number): number {
+  return Math.floor(h / 2);
+}
+
 /** Addresses for a selected linear weight. Flat index is never an activation index. */
 
 export const LINEAR_INPUT_STAGE: Record<number, number> = {
@@ -63,8 +73,8 @@ export function weightFacts(args: {
   if (typeof xB !== "number") return xB;
   if (typeof yA !== "number") return yA;
   if (typeof yB !== "number") return yB;
-  const contribA = xA * weight;
-  const contribB = xB * weight;
+  const contribA = linearTerm(xA, weight);
+  const contribB = linearTerm(xB, weight);
   if (!Number.isFinite(contribA) || !Number.isFinite(contribB)) return { error: "contribution not finite" };
   return {
     inputIndex: col,
@@ -105,6 +115,7 @@ export function termPathFacts(args: {
   xB: number | null | undefined;
   weight: number | null | undefined;
   product: number | null | undefined;
+  productB?: number | null | undefined;
   runningSum: number | null | undefined;
   outputA: number | null | undefined;
   outputB: number | null | undefined;
@@ -123,8 +134,10 @@ export function termPathFacts(args: {
   if (typeof runningSum !== "number") return runningSum;
   if (typeof outputA !== "number") return outputA;
   if (typeof outputB !== "number") return outputB;
-  const productB = xB * weight;
-  if (!Number.isFinite(productB)) return { error: "productB not finite" };
+  const productB = args.productB != null ? finite("productB", args.productB) : linearTerm(xB, weight);
+  if (typeof productB !== "number" || !Number.isFinite(productB)) {
+    return typeof productB === "object" ? productB : { error: "productB not finite" };
+  }
   return {
     inputIndex: args.inputIndex,
     outputIndex: args.outputIndex,
@@ -138,4 +151,45 @@ export function termPathFacts(args: {
     outputA,
     outputB,
   };
+}
+
+export function weightFlat(row: number, cols: number, col: number): number {
+  return row * cols + col;
+}
+
+export function splitWeightFlat(flat: number, cols: number): { row: number; col: number } {
+  return { row: Math.floor(flat / cols), col: flat % cols };
+}
+
+/** index → port → index. True when the flat address survives a split and rebuild. */
+export function weightRoundTrip(row: number, col: number, cols: number): boolean {
+  const flat = weightFlat(row, cols, col);
+  const back = splitWeightFlat(flat, cols);
+  return back.row === row && back.col === col && weightFlat(back.row, cols, back.col) === flat;
+}
+
+export function attentionFlat(head: number, width: number, t: number): number {
+  return head * width + t;
+}
+
+export function splitAttentionFlat(flat: number, width: number): { head: number; t: number } {
+  return { head: Math.floor(flat / width), t: flat % width };
+}
+
+/** Query-head index to physical KV row in [0,31]. Does not apply twice. */
+export function physicalKvFromQuery(queryIndex: number): number {
+  const { h, d } = headFromFlatIndex(queryIndex);
+  return kvHeadForQueryHead(h) * 8 + d;
+}
+
+/** Default query head for a KV row is 2·kvHead (H2 for KV1, H6 for KV3). */
+export function queryIndexForKv(kvIndex: number, pair: 0 | 1 = 0): number {
+  const kvHead = Math.floor(kvIndex / 8);
+  const d = kvIndex % 8;
+  const h = kvHead * 2 + pair;
+  return h * 8 + d;
+}
+
+export function woHeadDim(inputIndex: number): { h: number; d: number } {
+  return headFromFlatIndex(inputIndex);
 }

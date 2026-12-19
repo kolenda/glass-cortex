@@ -1,4 +1,10 @@
+import type { SourceRef } from "../inspection/sourceRef";
+import type { InspectionCacheStats } from "../inspection/cache";
+import type { PositionSnapshot, SessionInfo } from "../inspection/types";
+
 export type PromptSide = "A" | "B";
+
+export type { SourceRef };
 
 export type CompareRequest = {
   type: "compare";
@@ -23,9 +29,152 @@ export type ComputeSensitivityRequest = {
   side: "A" | "B";
   sessionId: number;
   position: number;
+  source?: SourceRef;
 };
 
 export type CancelRequest = { type: "cancel"; runId: number };
+
+export type GenSamplerConfig = {
+  temperature: number;
+  topK: number;
+  topP: number;
+  vocabSize: number;
+};
+
+export type GenExpectedTips = { A?: string; B?: string };
+
+export type GenStartRequest = {
+  type: "genStart";
+  runId: number;
+  requestId: number;
+  lastRevision?: number;
+  side: PromptSide;
+  prompt: string;
+  seedHex: string;
+  sampler: GenSamplerConfig;
+  expectedTipId: null;
+  /** Timeline client. Older callers omit both fields and keep the previous cache. */
+  maxNewTokens?: number;
+  orderedRequests?: boolean;
+};
+
+export type GenPlayRequest = {
+  type: "genPlay";
+  runId: number;
+  requestId: number;
+  lastRevision?: number;
+  expectedTips: GenExpectedTips;
+};
+
+export type GenPauseRequest = {
+  type: "genPause";
+  runId: number;
+  requestId: number;
+  lastRevision?: number;
+  expectedTips: GenExpectedTips;
+};
+
+export type GenStepRequest = {
+  type: "genStep";
+  runId: number;
+  requestId: number;
+  lastRevision?: number;
+  expectedTips: GenExpectedTips;
+};
+
+export type GenSeekRequest = {
+  type: "genSeek";
+  runId: number;
+  requestId: number;
+  lastRevision?: number;
+  side: PromptSide;
+  branchId: string;
+  nodeId: string;
+};
+
+export type GenCancelRequest = {
+  type: "genCancel";
+  runId: number;
+  requestId: number;
+  lastRevision?: number;
+};
+
+/** Read-only resync. Does not append and does not sample. */
+export type GenSyncRequest = {
+  type: "genSync";
+  runId: number;
+  requestId: number;
+};
+
+export type GenBranchResync = {
+  side: PromptSide;
+  branchId: string;
+  tipId: string;
+  rngAfterHex: string;
+  tokenCount: number;
+  tokenIds: number[];
+  nodeIds: string[];
+  labels: string[];
+  promptLength: number;
+  termination: {
+    reason: "eos" | "limit" | "cancel";
+    separatorTokenId: number;
+    rngAfterHex: string;
+    atNodeId: string;
+  } | null;
+};
+
+export type GenAckMessage = {
+  type: "genAck";
+  runId: number;
+  requestId: number;
+  command: string;
+  mode: "idle" | "playing" | "paused";
+  revision: number;
+  paused?: boolean;
+  branch?: GenBranchResync;
+  branches?: GenBranchResync[];
+};
+
+export type GenDeltaMessage = {
+  type: "genDelta";
+  runId: number;
+  requestId: number;
+  side: PromptSide;
+  revision: number;
+  kind: "token" | "eos" | "limit";
+  nodeId?: string;
+  tokenId?: number;
+  position?: number;
+  rngAfterHex?: string;
+  separatorTokenId?: number;
+  branchId?: string;
+  label?: string;
+  limitCause?: "user" | "context";
+};
+
+export type GenPreviewMessage = {
+  type: "genPreview";
+  runId: number;
+  requestId: number;
+  side: PromptSide;
+  branchId: string;
+  nodeId: string;
+  ok: boolean;
+  superseded?: boolean;
+  error?: string;
+  capture?: import("../generation/engineTypes").GenCapture;
+};
+
+export type GenErrorMessage = {
+  type: "genError";
+  runId: number;
+  requestId: number;
+  code: string;
+  message: string;
+  revision?: number;
+  revisionGap?: GenBranchResync[];
+};
 
 export type RunResult = {
   ids: number[];
@@ -93,6 +242,24 @@ export type CaptureRequest = {
   runId: number;
   sessionId: number;
   position: number;
+  source?: SourceRef;
+};
+
+export type ResolveInspectionRequest = {
+  type: "resolveInspection";
+  requestId: number;
+  runId: number;
+  source: SourceRef;
+};
+
+export type InspectionStatsRequest = {
+  type: "inspectionStats";
+  requestId: number;
+};
+
+export type ResetInspectionCountersRequest = {
+  type: "resetInspectionCounters";
+  requestId: number;
 };
 
 export type InspectTensorRequest = {
@@ -102,6 +269,7 @@ export type InspectTensorRequest = {
   revision: number;
   sessionId: number;
   position: number;
+  source?: SourceRef;
   weightId?: number;
   layer?: number;
   r0?: number;
@@ -110,6 +278,7 @@ export type InspectTensorRequest = {
   c1?: number;
   kvKind?: "K" | "V";
   kvHead?: number;
+  queryHead?: number;
   t0?: number;
   t1?: number;
   queryPosition: number;
@@ -122,6 +291,7 @@ export type InspectOperationRequest = {
   revision: number;
   sessionId: number;
   position: number;
+  source?: SourceRef;
   layer: number;
   stage: number;
   outputIndex: number;
@@ -134,6 +304,29 @@ export type RunOperationsVerifyRequest = {
   runId: number;
 };
 
+export type AnalyzeDifferencesRequest = {
+  type: "analyzeDifferences";
+  requestId: number;
+  runId: number;
+  sessionA: number;
+  sessionB: number;
+  positionA: number;
+  positionB: number;
+  sourceA?: SourceRef;
+  sourceB?: SourceRef;
+  layer?: number;
+  stage?: number;
+  metrics: ("signFlip" | "contribution" | "activation" | "attention" | "logit")[];
+  filters?: { minAbs?: number; row?: number; col?: number; signOnly?: boolean; relative?: boolean };
+  limit?: number;
+  cursor?: number;
+};
+
+export type CancelAnalysisRequest = {
+  type: "cancelAnalysis";
+  requestId: number;
+};
+
 export type WorkerIn =
   | CompareRequest
   | CancelRequest
@@ -141,8 +334,20 @@ export type WorkerIn =
   | InspectTensorRequest
   | InspectOperationRequest
   | RunOperationsVerifyRequest
+  | AnalyzeDifferencesRequest
+  | CancelAnalysisRequest
   | ComputeFibersRequest
   | ComputeSensitivityRequest
+  | ResolveInspectionRequest
+  | InspectionStatsRequest
+  | ResetInspectionCountersRequest
+  | GenStartRequest
+  | GenPlayRequest
+  | GenPauseRequest
+  | GenStepRequest
+  | GenSeekRequest
+  | GenCancelRequest
+  | GenSyncRequest
   | { type: "init"; requestId: number };
 
 export type InspectTensorResponse = {
@@ -176,16 +381,27 @@ export type RunOperationsVerifyResponse = {
   report?: import("../inspection/verifyOperationsSuite").VerifyReport;
 };
 
+export type AnalyzeDifferencesResponse = {
+  type: "analyzeDifferences";
+  requestId: number;
+  runId: number;
+  ok: boolean;
+  error?: string;
+  report?: import("../inspection/differences").DiffReport;
+};
+
 export type WorkerOut =
   | {
       type: "ready";
       maxSeqLen: number;
+      vocabSize?: number;
       capabilities?: { tensorDetail: boolean; inspectOps: boolean; schemaVersion: number };
     }
   | CompareResponse
   | InspectTensorResponse
   | InspectOperationResponse
   | RunOperationsVerifyResponse
+  | AnalyzeDifferencesResponse
   | ProgressMessage
   | {
       type: "capturePosition";
@@ -195,6 +411,36 @@ export type WorkerOut =
       error?: string;
       snapshot?: import("../inspection/types").PositionSnapshot;
     }
+  | {
+      type: "resolveInspection";
+      requestId: number;
+      runId: number;
+      ok: boolean;
+      error?: string;
+      source?: SourceRef;
+      snapshot?: PositionSnapshot;
+      session?: SessionInfo;
+      logits?: Float32Array;
+      top5?: RunResult["top5"];
+      cacheHit?: boolean;
+      forwards?: number;
+    }
+  | {
+      type: "inspectionStats";
+      requestId: number;
+      ok: boolean;
+      stats?: InspectionCacheStats;
+      heapBytes?: number;
+    }
+  | {
+      type: "resetInspectionCounters";
+      requestId: number;
+      ok: boolean;
+    }
   | SensitivityProgressMessage
   | SensitivityDoneMessage
+  | GenAckMessage
+  | GenDeltaMessage
+  | GenPreviewMessage
+  | GenErrorMessage
   | { type: "error"; message: string };
