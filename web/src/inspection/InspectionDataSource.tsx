@@ -22,7 +22,7 @@ export function InspectionDataSource({ surface, shellMode, generateLive, hasComp
         {lag ? <span className="gc-source-lag"> · {lag}</span> : null}
       </p>
       {badges && frame ? (
-        <motionBadges
+        <SlotBadges
           a={frame.A.status}
           b={frame.B.status}
           detail={frame.detail.status}
@@ -38,7 +38,7 @@ export function InspectionDataSource({ surface, shellMode, generateLive, hasComp
   );
 }
 
-function motionBadges(props: {
+function SlotBadges(props: {
   a: string;
   b: string;
   detail: string;

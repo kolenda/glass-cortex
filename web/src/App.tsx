@@ -51,6 +51,7 @@ import { traceAddress } from "./scene/navigationModel";
 import { activationSlice } from "./inspection/tensorResolver";
 import { softmaxDistribution as navDistribution } from "./inspection/distribution";
 import { probTrace } from "./inspection/operationTraceOps";
+import { installLiveGpuWindowApi } from "./scene/liveGpu";
 const model = buildModelGraph();
 const DEFAULT_A = "Once upon a time there was a little dog.";
 const DEFAULT_B = "Once upon a time there was a little cat.";
@@ -338,6 +339,7 @@ export function App() {
 
   useEffect(() => {
     installNavDiagnosticsWindowApi();
+    installLiveGpuWindowApi();
   }, []);
 
   const { positionA, positionB, pickToken, resetPositions } = useInspection(result);
@@ -361,6 +363,9 @@ export function App() {
   const encodingTouched = useRef(false);
   const [encodingNote, setEncodingNote] = useState("");
   const [sceneOverlay, setSceneOverlay] = useState<"none" | "temporal">("none");
+  useEffect(() => {
+    inspectionCoord?.setTemporalWanted(sceneOverlay === "temporal");
+  }, [inspectionCoord, sceneOverlay]);
   const [hideTree, setHideTree] = useState(false);
   const [hideInspector, setHideInspector] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -413,7 +418,13 @@ export function App() {
     const value=(snap:PositionSnapshot|null)=>{
       const xs=snap&&activationSlice(snap,layer,stage);
       if(!xs||matrixPickedFlat>=xs.length)return undefined;
-      if(snap&&[7,8].includes(stage)&&dataSide==="diff")return xs[Math.floor(matrixPickedFlat/(visiblePosition+1))*(snap.position+1)+matrixPickedFlat%(visiblePosition+1)];
+      if(snap&&[7,8].includes(stage)){
+        const cap=explorerDetail.cols??512;
+        const row=Math.floor(matrixPickedFlat/cap);
+        const col=matrixPickedFlat%cap;
+        if(col>=snap.position+1)return undefined;
+        return xs[row*(snap.position+1)+col];
+      }
       return ["output/softmax","output/prediction"].includes(explorerDetail.ownerId)?navDistribution(xs).probs[matrixPickedFlat]:xs[matrixPickedFlat];
     };
     const a=value(snapAView),b=value(snapBView);
@@ -836,10 +847,11 @@ export function App() {
       if (!liveScene.sideA && !liveScene.sideB) return null;
       return { a: liveScene.sideA, b: liveScene.sideB };
     }
+    if (viewMode !== "explorer" && result?.ok && result.a && result.b) return { a: result.a, b: result.b };
     if (useLiveFrame && liveScene.sideA && liveScene.sideB) return { a: liveScene.sideA, b: liveScene.sideB };
     if (!result?.ok || !result.a || !result.b) return null;
     return { a: result.a, b: result.b };
-  }, [generateLive, useLiveFrame, liveScene.sideA, liveScene.sideB, result]);
+  }, [generateLive, useLiveFrame, liveScene.sideA, liveScene.sideB, result, viewMode]);
 
   const sensView = useMemo(() => {
     if (!pair || generateLive) return null;
@@ -1248,7 +1260,7 @@ export function App() {
                 sideB={pair?.b ?? null}
                 dataSide={dataSide}
                 viewMode={viewMode}
-                explorer={{
+                explorer={viewMode === "explorer" ? {
                   lod: explorerLod,
                   expandedLayer: explorerBlock,
                   onLodChange: setExplorerLod,
@@ -1278,7 +1290,16 @@ export function App() {
                   linkMode,
                   encoding,
                   deltaAvailable: displayed?.deltaAvailable ?? false,
-                }}
+                  frameId: displayed?.frameId ?? null,
+                  overlay: sceneOverlay,
+                  parentSnapA: displayed?.parentA?.snapshot ?? null,
+                  parentSnapB: displayed?.parentB?.snapshot ?? null,
+                  clock: {
+                    playback: timelineSnap.playback,
+                    rate: timelineSnap.rate,
+                    k: displayed?.target.k ?? timelineSnap.k,
+                  },
+                } : undefined}
                 onSemantic={onSemantic}
                 attentionLayer={attLayer}
                 attentionHead={explorerHead}
@@ -1470,7 +1491,7 @@ export function App() {
                   }}
                 />
               ) : null}
-              <div data-testid="address" data-owner={explorerNodeId} data-mode={explorerDetail?.mode??"structure"}>
+              <div data-testid="address" data-owner={explorerNodeId} data-mode={explorerDetail?.mode??"structure"} data-frame-id={displayed?.frameId ?? ""}>
                 {explorerDetail && <strong>{explorerDetail.matrixSource==="weight"?"Weights":"Activations"} · {explorerDetail.ownerId}</strong>}
                 {operationTrace && <p data-testid="nav-result">{operationTrace.resultValue.toPrecision(7)}</p>}
                 {!result?.ok && shellMode === "compare" && <button onClick={runCompare} disabled={loading||running}>Run to inspect activations</button>}

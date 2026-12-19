@@ -97,8 +97,9 @@ try {
       if (view === "L2-28") {
         const source = await (await fetch("/src/scene/GlassScene.tsx")).text();
         const T = await import(source.match(/from "([^"]+\/three\.js[^"]+)"/)[1]);
-        const geo = ribbons[0].geometry.clone();
-        const mat = ribbons[0].material.clone();
+        const activeRibbon = ribbons.find((o) => o.geometry.instanceCount > 0) ?? ribbons[0];
+        const geo = activeRibbon.geometry.clone();
+        const mat = activeRibbon.material.clone();
         const height = 32 * samples.length;
         const target = new T.WebGLRenderTarget(65,height,{colorSpace:T.LinearSRGBColorSpace});
         const test = new T.Scene();

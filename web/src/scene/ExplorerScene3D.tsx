@@ -113,6 +113,11 @@ type Props = {
   encoding?: "structure" | "activations" | "weights";
   attentionHead?: number;
   deltaAvailable?: boolean;
+  frameId?: number | null;
+  overlay?: "none" | "temporal";
+  parentSnapA?: PositionSnapshot | null;
+  parentSnapB?: PositionSnapshot | null;
+  clock?: import("./liveGpu").LiveGpuClock;
 };
 
 function tensorViewForNode(
@@ -490,16 +495,23 @@ export function ExplorerScene3D({
   encoding = "structure",
   attentionHead = 2,
   deltaAvailable = false,
+  frameId = null,
+  overlay = "none",
+  parentSnapA = null,
+  parentSnapB = null,
+  clock = { playback: "paused", rate: 2, k: null },
 }: Props) {
   if (!detail || detail.mode === "none") detailViewProbe.mode = "none";
   const graph = useMemo(() => buildModelGraph(), []);
   const layout = useMemo(
-    () => buildExplorerLayout(graph, { lod, expandedLayer, detail, operationTrace }),
-    [graph, lod, expandedLayer, detail, operationTrace],
+    () => buildExplorerLayout(graph, { lod, expandedLayer, detail }),
+    [graph, lod, expandedLayer, detail],
   );
   const sideVectors = useMemo(() => {
-    if (!detail || detail.mode !== "matrix" || !detail.tensor || !matrixWeightShape) return null;
+    if (!detail || detail.mode !== "matrix" || !detail.tensor) return null;
     const { layer, stage } = detail.tensor;
+    const cols = matrixWeightShape?.cols ?? detail.cols ?? 64;
+    const rows = matrixWeightShape?.rows ?? detail.rows ?? 64;
     const inStage = ({ 2: 1, 3: 1, 4: 1, 10: 9, 13: 12, 14: 12, 16: 15 } as Record<number, number>)[stage];
     const take = (snap: typeof snapA, st: number, n: number) => {
       if (!snap || st === undefined) return null;
@@ -507,20 +519,17 @@ export function ExplorerScene3D({
       if (!raw) return null;
       return raw.length === n ? raw : raw.subarray(0, n);
     };
-    const mix = (a: Float32Array | null, b: Float32Array | null) => {
-      if (dataSide === "B") return b;
-      if (dataSide === "diff" && a && b && a.length === b.length) {
-        const d = new Float32Array(a.length);
-        for (let i = 0; i < d.length; i++) d[i] = b[i] - a[i];
-        return d;
-      }
-      return a;
-    };
     return {
-      input: mix(take(snapA, inStage, matrixWeightShape.cols), take(snapB, inStage, matrixWeightShape.cols)),
-      output: mix(take(snapA, stage, matrixWeightShape.rows), take(snapB, stage, matrixWeightShape.rows)),
+      inputA: take(snapA, inStage, cols),
+      inputB: take(snapB, inStage, cols),
+      outputA: take(snapA, stage, rows),
+      outputB: take(snapB, stage, rows),
+      parentInputA: take(parentSnapA, inStage, cols),
+      parentOutputA: take(parentSnapA, stage, rows),
+      parentInputB: take(parentSnapB, inStage, cols),
+      parentOutputB: take(parentSnapB, stage, rows),
     };
-  }, [detail, snapA, snapB, dataSide, matrixWeightShape]);
+  }, [detail, snapA, snapB, parentSnapA, parentSnapB, matrixWeightShape]);
 
   const matrixTensor = useMemo(() => {
     if (!detail || detail.mode !== "matrix" || !detail.tensor) return null;
@@ -787,26 +796,47 @@ export function ExplorerScene3D({
           position={layout.detailAnchor}
           values={matrixTensor.viewA.values}
           valuesB={matrixTensor.viewB?.values ?? null}
-          mode={detail.matrixSource==="weight"?"A":dataSide}
+          mode={dataSide}
           rows={matrixTensor.viewA.rows}
           cols={matrixTensor.viewA.cols}
-          inputValues={sideVectors?.input ?? null}
-          outputValues={sideVectors?.output ?? null}
+          inputValues={sideVectors?.inputA ?? null}
+          outputValues={sideVectors?.outputA ?? null}
+          inputB={sideVectors?.inputB ?? null}
+          outputB={sideVectors?.outputB ?? null}
+          parentInput={dataSide === "B" ? sideVectors?.parentInputB ?? null : sideVectors?.parentInputA ?? null}
+          parentOutput={dataSide === "B" ? sideVectors?.parentOutputB ?? null : sideVectors?.parentOutputA ?? null}
           pickedFlat={matrixPickedFlat}
           linkMode={linkMode}
           ownerLayer={detail.tensor?.layer}
           ownerStage={detail.tensor?.stage}
           ownerId={detail.ownerId}
           onPickCell={(_r, _c, flat) => onMatrixPick(flat)}
+          matrixSource={detail.matrixSource === "weight" ? "weight" : "activation"}
+          visibleCols={detail.tensor?.stage === 7 || detail.tensor?.stage === 8 ? (snapA?.position ?? snapB?.position ?? 0) + 1 : matrixTensor.viewA.cols}
+          frameId={frameId}
+          clock={clock}
+          overlay={overlay}
+          temporalAvailable={!!(dataSide === "B" ? parentSnapB : parentSnapA)}
         />}</group>
       ) : null}
       {detail?.mode === "operation" && layout.detailAnchor ? (
         <group name="nav-operation" userData={{owner:detail.ownerId,navPart:"operation",navAnchor:layout.detailAnchor}}>{operationTrace && Number.isFinite(operationTrace.resultValue) && <OperationField
           anchor={layout.detailAnchor}
           trace={operationTrace}
+          traceB={operationTraceB}
           termIndex={detail.termIndex}
           onPickTerm={onPickTerm}
           fiberValues={fiberValuesB}
+          dataSide={dataSide}
+          frameId={frameId}
+          clock={clock}
+          overlay={overlay}
+          temporalAvailable={!!(dataSide === "B" ? parentSnapB : parentSnapA)}
+          parentSnap={dataSide === "B" ? parentSnapB : parentSnapA}
+          layer={detail.tensor?.layer ?? 2}
+          inputStage={({ 2: 1, 3: 1, 4: 1, 10: 9, 13: 12, 14: 12, 16: 15 } as Record<number, number>)[detail.tensor?.stage ?? 10] ?? 9}
+          outputStage={detail.tensor?.stage ?? 10}
+          outputIndex={detail.outputIndex ?? 0}
         />}</group>
       ) : null}
       <ExplorerProbe

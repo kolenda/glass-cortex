@@ -1,3 +1,6 @@
+import { scaleIntensity } from "../inspection/scaleMap.ts";
+import { scaleM } from "../inspection/scaleProfile.ts";
+
 export type ContributionRibbon = {
   edge: {
     sourceLayer: number;
@@ -15,14 +18,9 @@ export type ContributionRibbon = {
   sign: number;
 };
 
-/** M = max(1e-8, max |v|) over the whole active output, before highlight. */
-export function contributionScale(values: ArrayLike<number>): number {
-  let m = 1e-8;
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i];
-    if (typeof v === "number" && Number.isFinite(v)) m = Math.max(m, Math.abs(v));
-  }
-  return m;
+/** Frozen contribution M from the Stories260K profile. Play never rescales. */
+export function contributionScale(_values?: ArrayLike<number>, M = scaleM("contrib").M): number {
+  return Math.max(M, 1e-8);
 }
 
 export function contributionRibbons(args: {
@@ -33,34 +31,31 @@ export function contributionRibbons(args: {
   z: number;
   values: ArrayLike<number>;
   selected: number | null;
+  M?: number;
 }): { fibers: ContributionRibbon[]; scale: number } {
-  const scale = contributionScale(args.values);
+  const scale = contributionScale(args.values, args.M ?? scaleM("contrib").M);
   const fibers: ContributionRibbon[] = [];
   for (let i = 0; i < args.ys.length; i++) {
     const v = Number(args.values[i]);
     if (!Number.isFinite(v)) continue;
-    const ratio = Math.abs(v) / scale;
-    const visual = v === 0 ? 0 : Math.min(1, Math.max(0, ratio));
-    const hot = args.selected === i && v !== 0;
-    const shown = v === 0 ? 0 : hot ? Math.max(visual, 0.7) : Math.max(visual, 0.28);
+    const visual = scaleIntensity(v, scale);
     const sign = v < 0 ? -1 : v > 0 ? 1 : 0;
     const y = args.ys[i];
     const arm = (x0: number, x1: number, slot: number) => {
-      const edge = {
-        sourceLayer: 0,
-        sourceDim: i,
-        targetLayer: 0,
-        targetDim: slot,
-        strength: v,
-        intermediate: false,
-      };
       fibers.push({
-        edge,
+        edge: {
+          sourceLayer: 0,
+          sourceDim: i,
+          targetLayer: 0,
+          targetDim: slot,
+          strength: v,
+          intermediate: false,
+        },
         start: [x0, y, args.z],
         control: [(x0 + x1) / 2, y, args.z],
         end: [x1, y, args.z],
         role: "normal",
-        visual: shown,
+        visual,
         sign,
       });
     };

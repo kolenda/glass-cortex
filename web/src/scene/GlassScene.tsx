@@ -70,6 +70,11 @@ type ExplorerOverlay = {
   linkMode?: import("./matrixLinks").MatrixLinkMode;
   encoding?: "structure" | "activations" | "weights";
   deltaAvailable?: boolean;
+  frameId?: number | null;
+  overlay?: "none" | "temporal";
+  parentSnapA?: PositionSnapshot | null;
+  parentSnapB?: PositionSnapshot | null;
+  clock?: import("./liveGpu").LiveGpuClock;
 };
 
 type Props = {
@@ -242,6 +247,11 @@ function SceneContent(props: Props) {
             encoding={props.explorer.encoding}
             attentionHead={props.attentionHead}
             deltaAvailable={props.explorer.deltaAvailable ?? !!(props.explorer.snapA && props.explorer.snapB)}
+            frameId={props.explorer.frameId}
+            overlay={props.explorer.overlay}
+            parentSnapA={props.explorer.parentSnapA}
+            parentSnapB={props.explorer.parentSnapB}
+            clock={props.explorer.clock}
           />
         </>
       ) : (

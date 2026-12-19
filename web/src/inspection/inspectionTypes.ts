@@ -73,6 +73,8 @@ export type InspectionFrame = {
   deltaAvailable: boolean;
   detail: DetailFrame;
   lag: FrameLag;
+  parentA?: SideFrame;
+  parentB?: SideFrame;
 };
 
 export type InspectionStoreState = {

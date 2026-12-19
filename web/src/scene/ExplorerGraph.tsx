@@ -45,6 +45,7 @@ export function ExplorerGraph({
   sceneOverlay = "none",
   onSceneOverlay,
 }: Props) {
+  void encodingNote;
   const graph = useMemo(() => buildModelGraph(), []);
   const visible = useMemo(() => nodesForLod(graph, lod, expandedBlock), [graph, lod, expandedBlock]);
 

@@ -255,8 +255,9 @@ export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): Explor
     const anchorV = owner && owner.layer === undefined ? ioNodePosition(owner,spacingX,nav)
       : stageWorld(detailStageFromOwner(nav.detail.ownerId), cx);
     detailAnchor = [anchorV.x, anchorV.y, anchorV.z];
-    const rows = nav.detail.rows ?? (nav.detail.mode === "operation" ? (nav.operationTrace?.terms?.length ?? 64) : 64);
-    const cols = nav.detail.cols ?? (nav.detail.mode === "operation" ? 1 : 64);
+    const attention = nav.detail.tensor?.stage === 7 || nav.detail.tensor?.stage === 8;
+    const rows = nav.detail.rows ?? (nav.detail.mode === "operation" ? 64 : 64);
+    const cols = attention ? 512 : (nav.detail.cols ?? (nav.detail.mode === "operation" ? 1 : 64));
     const box = detailFocusAabb(anchorV, nav.detail.mode, rows, cols);
     clearDetailVolume(picks, routes, box, nav.detail.ownerId, anchorV.x);
     bounds.min.copy(box.min);

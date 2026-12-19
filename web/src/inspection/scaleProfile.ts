@@ -73,6 +73,13 @@ export function profileAvailable(model = SCALE_PROFILE_MODEL, version = SCALE_PR
   return model === STORIES260K_SCALES_V1.model && version === STORIES260K_SCALES_V1.version;
 }
 
+export type WeightScaleName = keyof typeof STORIES260K_SCALES_V1.weights;
+
+export function weightScaleM(name: WeightScaleName = "wo"): { M: number; fallback: boolean } {
+  if (!profileAvailable()) return { M: SCALE_FALLBACK_M, fallback: true };
+  return { M: STORIES260K_SCALES_V1.weights[name], fallback: false };
+}
+
 export function scaleM(quantity: ScaleQuantity, stage?: number): { M: number; fallback: boolean } {
   if (!profileAvailable()) return { M: SCALE_FALLBACK_M, fallback: true };
   if (quantity === "stageRms") {
@@ -121,6 +128,28 @@ export function legendScaleFor(args: {
     const { M, fallback } = scaleM("residualSigned");
     return {
       quantity: args.dataSide === "diff" ? "Δ residual x" : "Residual x",
+      unit: "activation",
+      M,
+      signed: true,
+      fallback,
+      transform,
+    };
+  }
+  if (args.lod >= 4) {
+    const { M, fallback } = scaleM("contrib");
+    return {
+      quantity: args.dataSide === "diff" ? "Δ contribution c" : "Contribution c",
+      unit: "FP32 product",
+      M,
+      signed: true,
+      fallback,
+      transform,
+    };
+  }
+  if (args.lod === 3) {
+    const { M, fallback } = scaleM("contrib");
+    return {
+      quantity: args.dataSide === "diff" ? "Δ contribution c" : "Contribution c / x,y",
       unit: "activation",
       M,
       signed: true,

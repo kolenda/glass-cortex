@@ -644,6 +644,14 @@ label.chk {
   font-size: 0.68rem;
   color: #9fb0c4;
 }
+.gc-contrib-legend {
+  position: static;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  pointer-events: none;
+}
 .gc-value-table {
   table-layout: fixed;
 }
@@ -1314,13 +1322,32 @@ label.chk {
   left: 12px;
   bottom: 52px;
   z-index: 4;
-  max-width: min(340px, calc(100% - 24px));
-  padding: 0.35rem 0.5rem;
+  max-width: min(280px, calc(100% - 24px));
+  padding: 0.28rem 0.45rem;
   border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(4, 8, 16, 0.9);
-  font-size: 0.65rem;
+  background: rgba(4, 8, 16, 0.88);
+  font-size: 0.62rem;
   color: #c5d4e4;
-  pointer-events: none;
+  pointer-events: auto;
+}
+.gc-viz-legend--compact {
+  max-width: min(220px, calc(100% - 24px));
+}
+.gc-viz-legend-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+.gc-viz-legend-toggle {
+  float: right;
+  border: 0;
+  background: transparent;
+  color: #9fb0c4;
+  font-size: 0.58rem;
+  cursor: pointer;
+  padding: 0;
 }
 .gc-viz-legend-title {
   font-weight: 600;

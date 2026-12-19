@@ -13,6 +13,7 @@ import { OperationInspector } from "./OperationInspector";
 import type { OperationTrace } from "./operationTrace";
 import { activationSlice } from "./tensorResolver";
 import { LINEAR_INPUT_STAGE, termPathFacts, weightFacts } from "./selectionAddress";
+import { formatInspectScalar } from "./inspectFormat";
 
 type Props = {
   nodeId: string | null;
@@ -240,8 +241,8 @@ export function ComponentInspector({
 
       {vectorPick != null && viewA && matrixPickedFlat == null ? (
         <p className="gc-inspector-meta">
-          [{vectorPick}] A={formatNum(viewA.values[vectorPick])}
-          {viewB ? ` · B=${formatNum(viewB.values[vectorPick])} · Δ=${formatNum(viewB.values[vectorPick] - viewA.values[vectorPick])}` : ""}
+          [{vectorPick}] A={formatInspectScalar(viewA.values[vectorPick])}
+          {viewB ? ` · B=${formatInspectScalar(viewB.values[vectorPick])} · Δ=${formatInspectScalar(viewB.values[vectorPick] - viewA.values[vectorPick])}` : ""}
           {layer !== undefined && stage !== undefined && onExplainIndex ? (
             <>
               {" "}

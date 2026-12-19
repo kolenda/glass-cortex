@@ -24,6 +24,7 @@
     "test:gc43c": "node scripts/verify-gc43c.mjs",
     "test:gc43d": "node scripts/verify-gc43d.mjs",
     "test:gc43e": "node scripts/verify-gc43e.mjs",
+    "test:gc43f": "node scripts/verify-gc43f.mjs",
     "test:camera-yz": "node scripts/verify-camera-yz.mjs",
     "capture:gc4.2c": "node scripts/capture-gc42c.mjs",
     "test:generation-c-smoke": "node --experimental-strip-types scripts/verify-generation-c-smoke.mjs",

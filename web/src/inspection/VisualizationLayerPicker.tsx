@@ -113,8 +113,7 @@ export function VisualizationLayerPicker({
           aria-checked={overlay === "temporal"}
           data-testid="overlay-temporal"
           className={overlay === "temporal" ? "active" : ""}
-          disabled
-          title="Temporal change layer ships in GC.4.3F"
+          title="Δt = v(p) − v(parent), not B−A"
           onClick={() => onOverlay("temporal")}
         >
           Δt parent

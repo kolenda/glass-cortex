@@ -49,6 +49,7 @@ export type InspectionCoordinator = {
   setCompare(bundle: CompareBundle | null): void;
   setComparePositions(positionA: number, positionB: number): void;
   setDetail(detail: DetailAddress | null): void;
+  setTemporalWanted(wanted: boolean): void;
   noteManualTime(): void;
   retry(): void;
   getStats(): CoordinatorStats;
@@ -452,6 +453,64 @@ export function createInspectionCoordinator(options: {
     publishStore();
   }
 
+  let temporalWanted = false;
+
+  function parentSourceOf(source: SourceRef | null): SourceRef | null {
+    if (!source || source.p <= 0) return null;
+    if (source.kind === "compare") return { ...source, p: source.p - 1 };
+    const chips = timeline?.getSnapshot().sides?.[source.side]?.chips ?? [];
+    const parentChip = chips.find((chip) => chip.position === source.p - 1);
+    if (!parentChip) return null;
+    return generateSource(source.runId, source.side, parentChip.address.branchId, parentChip.address.nodeId, source.p - 1);
+  }
+
+  function parentFrameOf(side: SideFrame, playing: boolean): SideFrame {
+    if (side.status === "absent") return { ...EMPTY_SIDE_FRAME };
+    const parent = parentSourceOf(side.source);
+    if (!parent) {
+      return { ...EMPTY_SIDE_FRAME, status: "missing", reason: side.source && side.source.p <= 0 ? "before BOS" : "no parent", source: null };
+    }
+    const hit = reads.get(readKey(parent));
+    if (hit?.snapshot) {
+      return {
+        source: parent,
+        status: "ready",
+        reason: null,
+        snapshot: freezeSnapshot(hit.snapshot),
+        session: hit.session ?? null,
+        prefixIds: hit.session?.ids ?? null,
+        prefixLabels: hit.session?.tokenLabels ?? null,
+        logits: hit.logits ?? logitsFromSnapshot(hit.snapshot, 512),
+        top5: hit.top5 ?? null,
+        blockOutputs: blockOutputsFromSnap(hit.snapshot),
+      };
+    }
+    return {
+      ...EMPTY_SIDE_FRAME,
+      status: "missing",
+      reason: playing ? "parent sample unavailable during Play" : "parent not cached",
+      source: parent,
+    };
+  }
+
+  function maybeFetchParents(frame: InspectionFrame): void {
+    if (!temporalWanted) return;
+    const playing = timeline?.getSnapshot().playback === "playing";
+    if (playing) return;
+    const target = frame.target;
+    for (const side of [frame.parentA, frame.parentB]) {
+      if (!side?.source || side.status === "ready") continue;
+      postResolve(target, {
+        source: side.source,
+        status: "ready",
+        reason: null,
+        pinned: false,
+        actualP: side.source.p,
+        endStep: null,
+      });
+    }
+  }
+
   function sideFrameFromRead(targetSide: TargetSide): SideFrame {
     if (targetSide.status !== "ready" || !targetSide.source) {
       return {
@@ -502,6 +561,8 @@ export function createInspectionCoordinator(options: {
         requestedK: target.k,
         label: lagLabel(displayedK, target.k, true),
       },
+      parentA: displayed.parentA,
+      parentB: displayed.parentB,
     };
   }
 
@@ -586,6 +647,7 @@ export function createInspectionCoordinator(options: {
     const delayed = sampling && lastSampleK != null && target.k != null && target.k !== (timeline?.getSnapshot().k ?? target.k);
     const displayedK = target.k;
     const requestedK = timeline?.getSnapshot().k ?? target.k;
+    const playing = timeline?.getSnapshot().playback === "playing";
     const frame: InspectionFrame = {
       frameId: nextFrameId++,
       target,
@@ -604,6 +666,8 @@ export function createInspectionCoordinator(options: {
         requestedK,
         label: lagLabel(displayedK, requestedK, sampling && requestedK !== displayedK),
       },
+      parentA: parentFrameOf(A, !!playing),
+      parentB: target.sides === "A" ? { ...EMPTY_SIDE_FRAME } : parentFrameOf(B, !!playing),
     };
     if (!frameIsConsistent(frame)) {
       stats.inconsistent += 1;
@@ -612,6 +676,7 @@ export function createInspectionCoordinator(options: {
     displayed = frame;
     frames.push(frame);
     stats.published += 1;
+    maybeFetchParents(frame);
     pending = inflightSnapshots + inflightDetail > 0 || !!wanted || !!successor;
     error = A.status === "unavailable" ? A.reason : B.status === "unavailable" ? B.reason : null;
     if (manualStrict && lastManualK != null && frame.target.k === lastManualK) stats.lastManualOk = true;
@@ -803,6 +868,10 @@ export function createInspectionCoordinator(options: {
       if (mode !== "compare") return;
       bumpInspect();
       enqueue(buildTarget(), true);
+    },
+    setTemporalWanted(wanted) {
+      temporalWanted = wanted;
+      if (displayed) maybeFetchParents(displayed);
     },
     setDetail(next) {
       const same =

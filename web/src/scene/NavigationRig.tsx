@@ -56,7 +56,7 @@ export function NavigationRig(props:Props){
   const {lod,expandedLayer,detail,fitToken}=props;
   const level=detail?.mode==="operation"?4:detail?.mode==="matrix"?3:lod;
   const lastReset=useRef(props.resetToken);
-  const key=[props.resetToken,level,expandedLayer,detail?.ownerId,detail?.outputIndex,detail?.rows,detail?.cols,fitToken,renderSettingsStore.layoutRevision].join(":");
+  const key=[props.resetToken,level,expandedLayer,detail?.ownerId,detail?.outputIndex,detail?.rows,detail?.tensor?.stage===7||detail?.tensor?.stage===8?512:detail?.cols,fitToken,renderSettingsStore.layoutRevision].join(":");
   const layout=useMemo(()=>buildExplorerLayout(graph,{lod,expandedLayer,detail}),[key]);
   const motion=useMemo(()=>new CameraMotion(cam,ctl),[cam,ctl]);
   const live=useRef({...props,level,layout,key});

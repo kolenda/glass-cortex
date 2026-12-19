@@ -74,7 +74,7 @@ function HarnessApp() {
             deltaAvailable={delta}
             lod={3}
           />
-          <motionStub />
+          <MotionStub />
         </div>
         <aside className="gc-explorer-inspector-col" aria-label="Inspector mock">
           <InspectionDataSource
@@ -116,7 +116,7 @@ function HarnessApp() {
   );
 }
 
-function motionStub() {
+function MotionStub() {
   return (
     <div className="gc-presentation-transport-stub" data-testid="transport-stub" aria-hidden>
       Play · Pause · Scrub
