@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PositionSnapshot } from "./types";
-import { GC_STAGE_ATTENTION_PROBS } from "./stages";
 import {
   deltaLegendShort,
   formatDeltaPpFromProb,
@@ -8,13 +6,13 @@ import {
   INSPECT_EM_DASH,
   slotStatusLabel,
 } from "./inspectFormat.ts";
+import {
+  attentionRowsFromSnapshots,
+  type AttentionRowModel,
+} from "./attentionRowModel.ts";
 
-export type AttentionRowModel = {
-  t: number;
-  probA: number | null;
-  probB: number | null;
-  deltaPp: number | null;
-};
+export type { AttentionRowModel };
+export { attentionRowsFromSnapshots };
 
 type Props = {
   layer: number;
@@ -32,40 +30,6 @@ type Props = {
   onHeadChange?: (h: number) => void;
   headCount?: number;
 };
-
-export function attentionRowsFromSnapshots(
-  snapA: PositionSnapshot | null,
-  snapB: PositionSnapshot | null,
-  positionA: number,
-  positionB: number,
-  layer: number,
-  head: number,
-): AttentionRowModel[] {
-  const rowA = rowFor(snapA, positionA, layer, head);
-  const rowB = rowFor(snapB, positionB, layer, head);
-  const w = Math.max(rowA?.length ?? 0, rowB?.length ?? 0);
-  return Array.from({ length: w }, (_, t) => {
-    const a = rowA && t < rowA.length ? rowA[t] : null;
-    const b = rowB && t < rowB.length ? rowB[t] : null;
-    const deltaPp = a != null && b != null ? (b - a) * 100 : null;
-    return { t, probA: a, probB: b, deltaPp };
-  });
-}
-
-function rowFor(
-  snap: PositionSnapshot | null,
-  position: number,
-  layer: number,
-  head: number,
-): Float32Array | null {
-  if (!snap) return null;
-  const w = position + 1;
-  const d = snap.descriptors.find((x) => x.stage === GC_STAGE_ATTENTION_PROBS && x.layer === layer);
-  if (!d) return null;
-  const row = new Float32Array(w);
-  row.set(snap.values.subarray(d.offsetFloats + head * w, d.offsetFloats + head * w + w));
-  return row;
-}
 
 export function AttentionPresentation({
   layer,

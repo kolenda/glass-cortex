@@ -132,11 +132,11 @@ function tensorViewForNode(
   const d = snap.descriptors.find((x) => x.stage === stage && x.layer === layer);
   if (!d) return null;
   if (stage === 8 || stage === 7) {
-    const cols = w;
-    const n = head >= 0 ? w : d.rows * w;
+    const cols = d.cols > 0 ? d.cols : w;
+    const n = head >= 0 ? cols : d.rows * cols;
     const values =
       head >= 0
-        ? snap.values.subarray(d.offsetFloats + head * w, d.offsetFloats + head * w + w)
+        ? snap.values.subarray(d.offsetFloats + head * cols, d.offsetFloats + head * cols + cols)
         : snap.values.subarray(d.offsetFloats, d.offsetFloats + n);
     return { values, rows: head >= 0 ? 1 : d.rows, cols };
   }
@@ -812,7 +812,15 @@ export function ExplorerScene3D({
           ownerId={detail.ownerId}
           onPickCell={(_r, _c, flat) => onMatrixPick(flat)}
           matrixSource={detail.matrixSource === "weight" ? "weight" : "activation"}
-          visibleCols={detail.tensor?.stage === 7 || detail.tensor?.stage === 8 ? (snapA?.position ?? snapB?.position ?? 0) + 1 : matrixTensor.viewA.cols}
+          visibleCols={
+            detail.tensor?.stage === 7 || detail.tensor?.stage === 8
+              ? dataSide === "B"
+                ? (snapB?.position ?? 0) + 1
+                : dataSide === "diff"
+                  ? Math.min(snapA?.position ?? 0, snapB?.position ?? snapA?.position ?? 0) + 1
+                  : (snapA?.position ?? snapB?.position ?? 0) + 1
+              : matrixTensor.viewA.cols
+          }
           frameId={frameId}
           clock={clock}
           overlay={overlay}

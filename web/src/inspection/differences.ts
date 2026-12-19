@@ -141,39 +141,143 @@ function pushTop(heap: DiffHit[], hit: DiffHit, limit: number, byScore = false) 
 }
 
 const STAGE_NAME: Record<number, string> = {
+  0: "Block input",
+  1: "Attn RMSNorm",
   2: "Q",
   3: "K",
   4: "V",
+  5: "Q RoPE",
+  6: "K RoPE",
   7: "Scores",
   8: "Attention",
   9: "Head merge",
   10: "Wo",
+  11: "Residual + attn",
+  12: "FFN RMSNorm",
   13: "Gate",
   14: "Up",
+  15: "SwiGLU",
   16: "Down",
   17: "Block output",
+  18: "Final RMSNorm",
   19: "Logit",
 };
 
+const LINEAR_INPUT_STAGES = new Set([1, 9, 12, 15, 18]);
+
+export function activationOwnerId(layer: number, stage: number): string {
+  if (layer < 0 && stage === 19) return "output/logits";
+  if (layer < 0 && stage === 18) return "output/final_rms";
+  if (layer < 0) return "output/final_rms";
+  if (stage === 17) return `block/${layer}`;
+  return `block/${layer}/${stage}`;
+}
+
+export function isLogitHit(hit: DiffHit): boolean {
+  return hit.metric === "logit" || (hit.target.layer < 0 && hit.target.stage === 19 && hit.metric !== "probability" && hit.metric !== "contribution" && hit.target.ownerId !== "output/softmax");
+}
+
+export function isProbabilityHit(hit: DiffHit): boolean {
+  return hit.metric === "probability" || hit.target.ownerId === "output/softmax";
+}
+
+export function canUsedBy(hit: DiffHit): boolean {
+  return (hit.metric === "signFlip" || hit.metric === "activation") && LINEAR_INPUT_STAGES.has(hit.target.stage);
+}
+
 export function describeHit(hit: DiffHit): { title: string; tip: string } {
   const tip = hit.address;
-  const id = hit.target.outputIndex ?? hit.target.flat;
-  if (hit.metric === "probability" || hit.metric === "logit") {
+  const t = hit.target;
+  const id = t.outputIndex ?? t.flat;
+  if (isProbabilityHit(hit)) {
     const token = hit.token ? ` “${hit.token}”` : "";
-    const name = hit.metric === "probability" ? "Token probability" : "Logit";
-    return { title: `${name}${token} · id ${id ?? "?"}`, tip };
+    return { title: `Token probability${token} · id ${id ?? "?"}`, tip };
   }
-  if (hit.target.layer < 0 && hit.target.outputIndex != null && hit.target.termIndex != null) {
-    return { title: `Output projection · W[${hit.target.outputIndex},${hit.target.termIndex}]`, tip };
+  if (isLogitHit(hit)) {
+    const token = hit.token ? ` “${hit.token}”` : "";
+    return { title: `Logit${token} · id ${id ?? "?"}`, tip };
   }
-  const op = STAGE_NAME[hit.target.stage] ?? `stage ${hit.target.stage}`;
-  if (hit.metric === "contribution" && hit.target.outputIndex != null && hit.target.termIndex != null) {
-    return { title: `Block ${hit.target.layer} · ${op}[${hit.target.outputIndex},${hit.target.termIndex}]`, tip };
+  if (hit.metric === "contribution" && t.outputIndex != null && t.termIndex != null) {
+    if (t.layer < 0) return { title: `Output projection · W[${t.outputIndex},${t.termIndex}]`, tip };
+    const op = STAGE_NAME[t.stage] ?? `stage ${t.stage}`;
+    return { title: `Block ${t.layer} · ${op}[${t.outputIndex},${t.termIndex}]`, tip };
   }
-  if (hit.metric === "attention" || hit.metric === "score") {
-    return { title: `Block ${hit.target.layer} · ${op} H${hit.target.head ?? 0} t${hit.target.t ?? 0}`, tip };
+  const op = STAGE_NAME[t.stage] ?? `stage ${t.stage}`;
+  if (t.stage === 7 || t.stage === 8 || hit.metric === "attention" || hit.metric === "score") {
+    const head = t.head ?? 0;
+    const tok = t.t ?? 0;
+    return { title: `Block ${Math.max(0, t.layer)} · ${op} H${head} t${tok}`, tip };
   }
-  return { title: `Block ${Math.max(0, hit.target.layer)} · ${op}[${id ?? 0}]`, tip };
+  if (t.layer < 0 && t.stage === 18) {
+    return { title: `Final RMSNorm[${id ?? 0}]`, tip };
+  }
+  return { title: `Block ${Math.max(0, t.layer)} · ${op}[${id ?? 0}]`, tip };
+}
+
+export type DiffNavigation = {
+  ownerId: string;
+  layer: number | null;
+  lod: 1 | 2;
+  head: number | null;
+  residual: { layer: number; dim: number } | null;
+  operation: { outputIndex: number; termIndex?: number } | null;
+};
+
+export function navigationForHit(hit: DiffHit): DiffNavigation {
+  const t = hit.target;
+  if (isProbabilityHit(hit)) {
+    return {
+      ownerId: "output/softmax",
+      layer: null,
+      lod: 2,
+      head: null,
+      residual: null,
+      operation: t.outputIndex != null ? { outputIndex: t.outputIndex } : null,
+    };
+  }
+  if (isLogitHit(hit)) {
+    return {
+      ownerId: "output/logits",
+      layer: null,
+      lod: 2,
+      head: null,
+      residual: null,
+      operation: { outputIndex: t.outputIndex ?? t.flat ?? 0 },
+    };
+  }
+  if (hit.metric === "contribution" && t.outputIndex != null) {
+    return {
+      ownerId: t.layer < 0 ? "output/projection" : t.ownerId,
+      layer: t.layer < 0 ? null : t.layer,
+      lod: 2,
+      head: null,
+      residual: null,
+      operation: { outputIndex: t.outputIndex, termIndex: t.termIndex },
+    };
+  }
+  if (t.stage === 17 && t.layer >= 0) {
+    return {
+      ownerId: `block/${t.layer}`,
+      layer: t.layer,
+      lod: 1,
+      head: null,
+      residual: t.flat != null ? { layer: t.layer, dim: t.flat } : null,
+      operation: null,
+    };
+  }
+  return {
+    ownerId: t.ownerId || activationOwnerId(t.layer, t.stage),
+    layer: t.layer >= 0 ? t.layer : null,
+    lod: t.layer >= 0 ? 2 : 2,
+    head: t.head ?? null,
+    residual: null,
+    operation:
+      (t.stage === 7 || t.stage === 8) && t.flat != null
+        ? { outputIndex: t.flat }
+        : t.outputIndex != null && t.stage !== 7 && t.stage !== 8
+          ? { outputIndex: t.outputIndex }
+          : null,
+  };
 }
 
 export type DiffReport = {
@@ -223,12 +327,56 @@ export async function analyzeDifferences(args: {
       if (args.layer != null && d.layer !== args.layer) continue;
       if (args.stage != null && d.stage !== args.stage) continue;
       const b = args.snapB.descriptors.find((x) => x.stage === d.stage && x.layer === d.layer && x.head === d.head);
+      if ((d.stage === 7 || d.stage === 8) && b && d.rows === b.rows) {
+        const wA = d.cols;
+        const wB = b.cols;
+        const tMax = Math.min(wA, wB);
+        for (let h = 0; h < d.rows; h++) {
+          for (let t = 0; t < tMax; t++) {
+            const a = args.snapA.values[d.offsetFloats + h * wA + t];
+            const bv = args.snapB.values[b.offsetFloats + h * wB + t];
+            if (!Number.isFinite(a) || !Number.isFinite(bv)) {
+              skipped++;
+              continue;
+            }
+            compared++;
+            const delta = bv - a;
+            const flip = isSignFlip(a, bv);
+            if (want.has("signFlip") && !flip) continue;
+            const hit: DiffHit = {
+              metric: flip && want.has("signFlip") ? "signFlip" : "activation",
+              groupKey: `act:${d.layer}:${d.stage}`,
+              address: `L${d.layer}/s${d.stage}/h=${h}/t=${t}`,
+              a,
+              b: bv,
+              delta,
+              signFlip: flip,
+              target: {
+                ownerId: `block/${d.layer}/${d.stage}`,
+                layer: d.layer,
+                stage: d.stage,
+                baseLod: 3,
+                head: h,
+                t,
+                flat: h * wA + t,
+                outputIndex: t,
+              },
+            };
+            if (!keep(hit, filters)) continue;
+            if (want.has("signFlip") && hit.metric !== "signFlip") continue;
+            pushTop(hits, hit, keepN);
+          }
+        }
+        skipped += d.rows * Math.abs(wA - wB);
+        continue;
+      }
       if (!b || b.rows !== d.rows || b.cols !== d.cols) {
         skipped += d.rows * d.cols;
         continue;
       }
       const n = d.rows * d.cols;
-      for (let i = 0; i < n; i++) {
+      const limitN = d.layer < 0 && d.stage === 19 ? Math.min(n, 512) : n;
+      for (let i = 0; i < limitN; i++) {
         const a = args.snapA.values[d.offsetFloats + i];
         const bv = args.snapB.values[b.offsetFloats + i];
         if (!Number.isFinite(a) || !Number.isFinite(bv)) {
@@ -239,21 +387,23 @@ export async function analyzeDifferences(args: {
         const delta = bv - a;
         const flip = isSignFlip(a, bv);
         if (want.has("signFlip") && !flip) continue;
+        const ownerId = activationOwnerId(d.layer, d.stage);
+        const address =
+          d.layer < 0 && d.stage === 19 ? `logit/${i}` : `L${d.layer}/s${d.stage}[${i}]`;
         const hit: DiffHit = {
           metric: flip && want.has("signFlip") ? "signFlip" : "activation",
           groupKey: `act:${d.layer}:${d.stage}`,
-          address: `L${d.layer}/s${d.stage}[${i}]`,
+          address,
           a,
           b: bv,
           delta,
           signFlip: flip,
           target: {
-            ownerId: d.layer < 0 ? "output/final_rms" : `block/${d.layer}/${d.stage}`,
+            ownerId,
             layer: d.layer,
             stage: d.stage,
             baseLod: d.stage === 17 ? 1 : 3,
             flat: i,
-            termIndex: i,
             outputIndex: i,
           },
         };
@@ -305,6 +455,10 @@ export async function analyzeDifferences(args: {
             }
             if (pass === "rms") continue;
             if (filters.col != null && i !== filters.col) continue;
+            if (j < 0 || i < 0 || j >= spec.rows || i >= spec.cols) {
+              skipped++;
+              continue;
+            }
             const hit: DiffHit = {
               metric: "contribution",
               groupKey: `c:${layer}:${spec.stage}`,
@@ -344,26 +498,28 @@ export async function analyzeDifferences(args: {
       const a = activationOf(args.snapA, L, 8);
       const b = activationOf(args.snapB, L, 8);
       if (!a || !b) continue;
-      const width = Math.min(a.length, b.length) / 8;
-      const w = Math.floor(width);
+      const wA = args.snapA.descriptors.find((x) => x.layer === L && x.stage === 8)?.cols ?? Math.floor(a.length / 8);
+      const wB = args.snapB.descriptors.find((x) => x.layer === L && x.stage === 8)?.cols ?? Math.floor(b.length / 8);
+      const tMax = Math.min(wA, wB);
       for (let h = 0; h < 8; h++) {
-        for (let t = 0; t < w; t++) {
-          const i = h * w + t;
-          if (i >= a.length || i >= b.length) {
+        for (let t = 0; t < tMax; t++) {
+          const iA = h * wA + t;
+          const iB = h * wB + t;
+          if (h >= 8 || t >= wA || t >= wB || iA >= a.length || iB >= b.length) {
             skipped++;
             continue;
           }
           compared++;
-          const delta = b[i] - a[i];
+          const delta = b[iB] - a[iA];
           const hit: DiffHit = {
             metric: "attention",
             groupKey: `P:${L}:${h}`,
             address: `L${L}/P/h=${h}/t=${t}`,
-            a: a[i],
-            b: b[i],
+            a: a[iA],
+            b: b[iB],
             delta,
-            signFlip: isSignFlip(a[i], b[i]),
-            target: { ownerId: `block/${L}/8`, layer: L, stage: 8, baseLod: 3, head: h, t, flat: i },
+            signFlip: isSignFlip(a[iA], b[iB]),
+            target: { ownerId: `block/${L}/8`, layer: L, stage: 8, baseLod: 3, head: h, t, flat: iA },
           };
           if (keep(hit, filters)) pushTop(hits, hit, keepN);
         }
@@ -377,22 +533,25 @@ export async function analyzeDifferences(args: {
       const a = activationOf(args.snapA, L, 7);
       const b = activationOf(args.snapB, L, 7);
       if (!a || !b) continue;
-      const width = Math.floor(Math.min(a.length, b.length) / 8);
+      const wA = args.snapA.descriptors.find((x) => x.layer === L && x.stage === 7)?.cols ?? Math.floor(a.length / 8);
+      const wB = args.snapB.descriptors.find((x) => x.layer === L && x.stage === 7)?.cols ?? Math.floor(b.length / 8);
+      const tMax = Math.min(wA, wB);
       for (let h = 0; h < 8; h++) {
-        for (let t = 0; t < width; t++) {
-          const i = h * width + t;
-          if (i >= a.length || i >= b.length) continue;
+        for (let t = 0; t < tMax; t++) {
+          const iA = h * wA + t;
+          const iB = h * wB + t;
+          if (h >= 8 || t >= wA || t >= wB || iA >= a.length || iB >= b.length) continue;
           compared++;
-          const delta = b[i] - a[i];
+          const delta = b[iB] - a[iA];
           const hit: DiffHit = {
             metric: "score",
             groupKey: `S:${L}:${h}`,
             address: `L${L}/score/h=${h}/t=${t}`,
-            a: a[i],
-            b: b[i],
+            a: a[iA],
+            b: b[iB],
             delta,
-            signFlip: isSignFlip(a[i], b[i]),
-            target: { ownerId: `block/${L}/7`, layer: L, stage: 7, baseLod: 3, head: h, t, flat: i },
+            signFlip: isSignFlip(a[iA], b[iB]),
+            target: { ownerId: `block/${L}/7`, layer: L, stage: 7, baseLod: 3, head: h, t, flat: iA },
           };
           if (keep(hit, filters)) pushTop(hits, hit, keepN);
         }
@@ -404,7 +563,7 @@ export async function analyzeDifferences(args: {
     const a = activationOf(args.snapA, -1, 19);
     const b = activationOf(args.snapB, -1, 19);
     if (a && b) {
-      const n = Math.min(a.length, b.length);
+      const n = Math.min(a.length, b.length, 512);
       if (want.has("logit")) {
         for (let i = 0; i < n; i++) {
           if (!Number.isFinite(a[i]) || !Number.isFinite(b[i])) continue;

@@ -42,7 +42,9 @@ import { buildModelGraph, nodeById, type ModelNode } from "./inspection/modelGra
 import { ExplorerGraph, explorerBreadcrumbs } from "./scene/ExplorerGraph";
 import type { SemanticCommand } from "./scene/NavigationRig";
 import { DifferenceInspector } from "./inspection/DifferenceInspector";
-import type { DiffHit, DiffMetric } from "./inspection/differences";
+import { navigationForHit, type DiffHit, type DiffMetric } from "./inspection/differences";
+import { sourceCacheKey } from "./inspection/sourceRef";
+import { SENS_FLOATS } from "./sensitivity";
 
 import { explorerViewCamera } from "./scene/explorerZoom";
 import type { ExplorerDetailPath } from "./scene/explorerNavTypes";
@@ -237,22 +239,45 @@ export function App() {
         return;
       }
       if (msg.type === "sensitivityProgress") {
-        if (msg.runId === runIdRef.current) setProgress(msg.message);
+        if (msg.runId === runIdRef.current || msg.runId === analysisRunIdRef.current) setProgress(msg.message);
         return;
       }
       if (msg.type === "sensitivityDone") {
-        if (msg.runId !== runIdRef.current) return;
+        if (msg.runId !== runIdRef.current && msg.runId !== analysisRunIdRef.current) return;
         if (!msg.ok) {
           if (msg.error !== "cancelled") setError(msg.error ?? "fibers failed");
+          setProgress(null);
           return;
         }
+        const frame = displayedRef.current;
+        const keyA = frame?.A.source ? `${sourceCacheKey(frame.A.source)}:fd:h=0.002:central-v1` : null;
+        const keyB = frame?.B.source ? `${sourceCacheKey(frame.B.source)}:fd:h=0.002:central-v1` : null;
+        if (generateLiveRef.current) {
+          if (msg.sourceKeyA && keyA && msg.sourceKeyA !== keyA) {
+            setProgress(null);
+            return;
+          }
+          if (msg.sourceKeyB && keyB && msg.sourceKeyB !== keyB) {
+            setProgress(null);
+            return;
+          }
+        }
+        liveSensRef.current = {
+          keyA: keyA ?? msg.sourceKeyA ?? null,
+          keyB: keyB ?? msg.sourceKeyB ?? null,
+          pA: msg.pA ?? frame?.A.snapshot?.position ?? null,
+          pB: msg.pB ?? frame?.B.snapshot?.position ?? null,
+          A: msg.sensitivityA ?? null,
+          B: msg.sensitivityB ?? null,
+        };
+        setLiveSensTick((n) => n + 1);
         setResult((prev) => {
-          if (!prev?.ok || !prev.a || !prev.b || !msg.sensitivityA || !msg.sensitivityB) return prev;
+          if (!prev?.ok || !prev.a) return prev;
           const next = {
             ...prev,
-            a: { ...prev.a, sensitivity: msg.sensitivityA },
-            b: { ...prev.b, sensitivity: msg.sensitivityB },
-            sensitivityReady: true,
+            a: msg.sensitivityA ? { ...prev.a, sensitivity: msg.sensitivityA } : prev.a,
+            b: prev.b && msg.sensitivityB ? { ...prev.b, sensitivity: msg.sensitivityB } : prev.b,
+            sensitivityReady: !!(msg.sensitivityA && (msg.sensitivityB || !prev.b)),
             timingFibersMs: msg.timingMs,
           };
           (window as unknown as { __gcLast?: CompareResponse }).__gcLast = next;
@@ -300,6 +325,7 @@ export function App() {
         if (viewModeRef.current === "fibers" && msg.a && msg.b && workerRef.current) {
           const positionA = msg.positionA ?? msg.a.ids.length - 1;
           const positionB = msg.positionB ?? msg.b.ids.length - 1;
+          analysisRunIdRef.current = msg.runId;
           workerRef.current.postMessage({
             type: "computeFibers",
             runId: msg.runId,
@@ -311,7 +337,7 @@ export function App() {
       if (msg.type === "analyzeDifferences") {
         if (msg.requestId !== diffReq.current) return;
         if (!msg.ok || !msg.report) {
-          setDiffStatus(msg.error ?? "Difference analysis failed");
+          setDiffStatus(msg.error === "cancelled" ? "Ranking cancelled." : (msg.error ?? "Difference analysis failed"));
           setDiffHits([]);
           return;
         }
@@ -344,6 +370,17 @@ export function App() {
 
   const { positionA, positionB, pickToken, resetPositions } = useInspection(result);
   const generateLive = shellMode === "generate" && timelineSnap.phase !== "idle" && timelineSnap.runId != null;
+  const pickInspectToken = useCallback(
+    (side: "A" | "B", index: number) => {
+      if (generateLive) {
+        const chip = timelineSnap.sides[side]?.chips.find((item) => item.position === index);
+        if (chip) dispatchTimeline({ type: "selectNode", address: chip.address });
+        return;
+      }
+      pickToken(side, index);
+    },
+    [dispatchTimeline, generateLive, pickToken, timelineSnap.sides],
+  );
   const displayed = inspectionState.displayed;
   const liveScene = sceneFromFrame(displayed);
   const useLiveFrame = generateLive || (shellMode === "compare" && !!displayed?.A.snapshot);
@@ -405,6 +442,28 @@ export function App() {
   const diffReq = useRef(0);
   const [diffHits, setDiffHits] = useState<DiffHit[]>([]);
   const [diffStatus, setDiffStatus] = useState("Open Differences to rank the current positions.");
+  const diffPairKey = useRef<string | null>(null);
+  const analysisRunIdRef = useRef(0);
+  const liveSensRef = useRef<{
+    keyA: string | null;
+    keyB: string | null;
+    pA: number | null;
+    pB: number | null;
+    A: Float32Array | null;
+    B: Float32Array | null;
+  }>({
+    keyA: null,
+    keyB: null,
+    pA: null,
+    pB: null,
+    A: null,
+    B: null,
+  });
+  const [liveSensTick, setLiveSensTick] = useState(0);
+  const displayedRef = useRef(displayed);
+  displayedRef.current = displayed;
+  const generateLiveRef = useRef(generateLive);
+  generateLiveRef.current = generateLive;
 
   useEffect(()=>{Object.assign(window,{__gcSelection:selection,__gcViewMode:viewMode,__gcLod:explorerLod,__gcNode:explorerNodeId,__gcCamera:()=>explorerViewCamera.current,__gcVisitCount:()=>history.current.past.length});},[selection,viewMode,explorerLod,explorerNodeId]);
   const stage = explorerSelected?.stage ?? globalStages[explorerNodeId ?? ""];
@@ -463,8 +522,13 @@ export function App() {
     setExplorerLod(v.lod);setExplorerBlock(v.block);setExplorerNodeId(v.nodeId);setExplorerHead(v.head);
     setAttHead(v.head);setExplorerDetail(v.detail);setMatrixPickedFlat(v.flat);setTraceTermIndex(v.term);
     setViewMode(v.mode);setSelection(v.selection);setDataSide(v.side);setLinkMode(v.linkMode);setEncoding(v.encoding);
-    setDiffOpen(v.diffOpen);setDiffCursor(v.diffCursor);setDiffHits(v.diffHits);setDiffNext(v.diffNext);
-    setDiffStatus(v.diffStatus);setDiffScope(v.diffScope);setDiffMetric(v.diffMetric);setDiffRelative(v.diffRelative);
+    setDiffOpen(v.diffOpen);setDiffCursor(v.diffCursor);
+    if (diffPairKey.current && diffPairKey.current === currentPairKey()) {
+      setDiffHits(v.diffHits);setDiffNext(v.diffNext);setDiffStatus(v.diffStatus);
+    } else {
+      setDiffHits([]);setDiffNext(undefined);setDiffStatus("Open Differences to rank the current positions.");
+    }
+    setDiffScope(v.diffScope);setDiffMetric(v.diffMetric);setDiffRelative(v.diffRelative);
     setDiffRow(v.diffRow);setDiffCol(v.diffCol);
     if(v.positionA!==positionA)pickToken("A",v.positionA);
     if(v.positionB!==positionB)pickToken("B",v.positionB);
@@ -843,34 +907,66 @@ export function App() {
   }, [result?.runId]);
 
   const pair = useMemo(() => {
+    const nanSens = () => {
+      const s = new Float32Array(SENS_FLOATS);
+      s.fill(Number.NaN);
+      return s;
+    };
+    const keyA = displayed?.A.source ? `${sourceCacheKey(displayed.A.source)}:fd:h=0.002:central-v1` : null;
+    const keyB = displayed?.B.source ? `${sourceCacheKey(displayed.B.source)}:fd:h=0.002:central-v1` : null;
+    const live = liveSensRef.current;
+    const attach = (side: typeof liveScene.sideA, key: string | null, data: Float32Array | null, compareSens?: Float32Array) => {
+      if (!side) return null;
+      if (data && ((key && (live.keyA === key || live.keyB === key)) || (!key && (data === live.A || data === live.B)))) {
+        return { ...side, sensitivity: data };
+      }
+      if (!generateLive && compareSens && result?.sensitivityReady) return { ...side, sensitivity: compareSens };
+      return { ...side, sensitivity: nanSens() };
+    };
     if (generateLive) {
       if (!liveScene.sideA && !liveScene.sideB) return null;
-      return { a: liveScene.sideA, b: liveScene.sideB };
+      return {
+        a: attach(liveScene.sideA, keyA, live.A),
+        b: attach(liveScene.sideB, keyB, live.B),
+      };
     }
-    if (viewMode !== "explorer" && result?.ok && result.a && result.b) return { a: result.a, b: result.b };
-    if (useLiveFrame && liveScene.sideA && liveScene.sideB) return { a: liveScene.sideA, b: liveScene.sideB };
+    if (viewMode !== "explorer" && result?.ok && result.a && result.b) {
+      return {
+        a: attach(result.a, keyA, live.A, result.a.sensitivity),
+        b: attach(result.b, keyB, live.B, result.b.sensitivity),
+      };
+    }
+    if (useLiveFrame && (liveScene.sideA || liveScene.sideB)) {
+      return {
+        a: attach(liveScene.sideA, keyA, live.A, result?.a?.sensitivity),
+        b: attach(liveScene.sideB, keyB, live.B, result?.b?.sensitivity),
+      };
+    }
     if (!result?.ok || !result.a || !result.b) return null;
     return { a: result.a, b: result.b };
-  }, [generateLive, useLiveFrame, liveScene.sideA, liveScene.sideB, result, viewMode]);
+  }, [generateLive, useLiveFrame, liveScene.sideA, liveScene.sideB, result, viewMode, displayed, liveSensTick]);
 
   const sensView = useMemo(() => {
-    if (!pair || generateLive) return null;
-    if (dataSide === "A") return pair.a?.sensitivity ?? null;
-    if (dataSide === "B") return pair.b?.sensitivity ?? null;
-    if (!pair.a?.sensitivity || !pair.b?.sensitivity) return null;
-    const d = new Float32Array(pair.a.sensitivity.length);
-    for (let i = 0; i < d.length; i++) d[i] = pair.b.sensitivity[i] - pair.a.sensitivity[i];
+    if (!pair) return null;
+    const usable = (s: Float32Array | null | undefined) => (s && s.length > 0 && Number.isFinite(s[0]) ? s : null);
+    if (dataSide === "A") return usable(pair.a?.sensitivity);
+    if (dataSide === "B") return usable(pair.b?.sensitivity);
+    const a = usable(pair.a?.sensitivity);
+    const b = usable(pair.b?.sensitivity);
+    if (!a || !b) return null;
+    const d = new Float32Array(a.length);
+    for (let i = 0; i < d.length; i++) d[i] = b[i] - a[i];
     return d;
-  }, [pair, dataSide, generateLive]);
+  }, [pair, dataSide]);
 
   const selDetail = useMemo(() => {
-    if (!pair || !selection || !sensView || !pair.a || !pair.b) return null;
+    if (!pair || !selection || !sensView || !pair.a) return null;
     const { incoming, outgoing } = selectionSensitivity(sensView, selection);
     const la = selection.layer;
     const d = selection.dim;
     const xA = pair.a.blockOutputs[la * pair.a.dim + d];
-    const xB = pair.b.blockOutputs[la * pair.b.dim + d];
-    return { incoming, outgoing, xA, xB, dx: xB - xA };
+    const xB = pair.b ? pair.b.blockOutputs[la * pair.b.dim + d] : Number.NaN;
+    return { incoming, outgoing, xA, xB, dx: Number.isFinite(xB) ? xB - xA : Number.NaN };
   }, [pair, selection, sensView]);
 
   useEffect(() => {
@@ -887,6 +983,7 @@ export function App() {
         if (!ok) return;
         timelineRef.current?.dispatch({ type: "cancel" });
       }
+      cancelAnalyses();
       if (next === "compare") {
         coordinatorRef.current?.setMode("compare");
         if (compareBundleRef.current) coordinatorRef.current?.setCompare(compareBundleRef.current);
@@ -914,14 +1011,44 @@ export function App() {
     });
   }, [promptA, promptB, shellMode]);
 
+  const currentPairKey = useCallback(() => {
+    const frame = displayedRef.current;
+    if (frame?.A.source && frame?.B.source) return `${sourceCacheKey(frame.A.source)}|${sourceCacheKey(frame.B.source)}`;
+    if (result?.ok && result.sessionIdA != null && result.sessionIdB != null) {
+      return `compare:${result.runId}:${result.sessionIdA}:${positionA}|${result.sessionIdB}:${positionB}`;
+    }
+    return null;
+  }, [positionA, positionB, result]);
+
+  const cancelAnalyses = useCallback(() => {
+    workerRef.current?.postMessage({ type: "cancelAnalysis", requestId: diffReq.current });
+    diffReq.current = ++reqId.current;
+    liveSensRef.current = { keyA: null, keyB: null, pA: null, pB: null, A: null, B: null };
+    setLiveSensTick((n) => n + 1);
+    setDiffHits([]);
+    setDiffNext(undefined);
+    diffPairKey.current = null;
+  }, []);
+
   const refreshDiff = useCallback(
     (metric: DiffMetric = diffMetric, rowText = diffRow, colText = diffCol, cursor = diffCursor) => {
-      if (generateLive || inspectionState.computeBlocked) {
-        setDiffStatus("Differences are available only for a matching paused comparison.");
+      const frame = displayedRef.current;
+      const paused = !generateLive || timelineSnap.playback === "paused";
+      const sourceA = frame?.A.source ?? null;
+      const sourceB = frame?.B.source ?? null;
+      if (!paused || inspectionState.computeBlocked) {
+        setDiffStatus("Differences need a matching paused pair.");
         setDiffHits([]);
         return;
       }
-      if (!workerRef.current || !result?.ok || result.sessionIdA == null || result.sessionIdB == null) {
+      if (!workerRef.current) return;
+      if (generateLive || useLiveFrame) {
+        if (!sourceA || !sourceB || frame?.A.status !== "ready" || frame?.B.status !== "ready") {
+          setDiffStatus(sourceA && !sourceB ? "Differences need both sides A and B." : "Waiting for a matching inspection pair.");
+          setDiffHits([]);
+          return;
+        }
+      } else if (!result?.ok || result.sessionIdA == null || result.sessionIdB == null) {
         setDiffStatus("Run a comparison first.");
         return;
       }
@@ -936,14 +1063,17 @@ export function App() {
       const stage = diffScope === "component" || diffScope === "tensor" ? scopeStage : undefined;
       setDiffOpen(true);
       setDiffStatus("Ranking…");
+      diffPairKey.current = currentPairKey();
       workerRef.current.postMessage({
         type: "analyzeDifferences",
         requestId,
-        runId: result.runId,
-        sessionA: result.sessionIdA,
-        sessionB: result.sessionIdB,
-        positionA,
-        positionB,
+        runId: generateLive ? (timelineSnap.runId ?? 0) : (result?.runId ?? 0),
+        sessionA: result?.sessionIdA ?? 0,
+        sessionB: result?.sessionIdB ?? 0,
+        positionA: sourceA?.p ?? positionA,
+        positionB: sourceB?.p ?? positionB,
+        sourceA: sourceA ?? undefined,
+        sourceB: sourceB ?? undefined,
         layer,
         stage,
         metrics: [metric],
@@ -956,25 +1086,31 @@ export function App() {
         cursor,
       });
     },
-    [diffCol, diffCursor, diffMetric, diffRelative, diffRow, diffScope, explorerBlock, explorerSelected, positionA, positionB, result],
+    [currentPairKey, diffCol, diffCursor, diffMetric, diffRelative, diffRow, diffScope, explorerBlock, explorerSelected, generateLive, inspectionState.computeBlocked, positionA, positionB, result, timelineSnap.playback, timelineSnap.runId, useLiveFrame],
   );
 
   function openDiffHit(hit:DiffHit){
     const t=hit.target;
+    const nav=navigationForHit(hit);
     remember();setViewMode("explorer");setDiffOpen(true);setExplorerDetail(null);
     setMatrixPickedFlat(null);setTraceTermIndex(undefined);
-    const residual=hit.metric==="activation"&&t.stage===17;
-    setExplorerBlock(!residual&&t.layer>=0?t.layer:null);
-    setExplorerLod(!residual&&t.layer>=0?2:1);
-    const id=hit.metric==="probability"?"output/softmax":residual?"block/"+t.layer:t.ownerId;
-    setExplorerNodeId(id);
-    setSelection(residual&&t.flat!=null?{layer:t.layer,dim:t.flat}:null);
-    if(t.head!=null){setExplorerHead(t.head);setAttHead(t.head);setAttLayer(t.layer);}
-    if(["logit","probability","contribution"].includes(hit.metric)&&t.outputIndex!=null){
-      const tensor=tensorPath(id,t.layer,t.layer<0?19:t.stage,activePosition);
-      setExplorerDetail({...tensor,mode:"operation",outputIndex:t.outputIndex,termIndex:t.termIndex,rows:tensor.cols,cols:1});
-      setTraceTermIndex(t.termIndex);
-      if(t.termIndex!=null)setMatrixPickedFlat(t.outputIndex*tensor.cols!+t.termIndex);
+    setExplorerBlock(nav.layer);
+    setExplorerLod(nav.lod);
+    setExplorerNodeId(nav.ownerId);
+    setSelection(nav.residual);
+    if(nav.head!=null){setExplorerHead(nav.head);setAttHead(nav.head);setAttLayer(t.layer);}
+    if(nav.operation){
+      const stage=t.layer<0?19:t.stage;
+      const tensor=tensorPath(nav.ownerId,t.layer,stage,activePosition);
+      setExplorerDetail({...tensor,mode:"operation",outputIndex:nav.operation.outputIndex,termIndex:nav.operation.termIndex,rows:tensor.matrixSource==="weight"?tensor.cols:stage===7||stage===8?activePosition+1:tensor.rows,cols:1});
+      setTraceTermIndex(nav.operation.termIndex);
+      if(nav.operation.termIndex!=null && tensor.cols) setMatrixPickedFlat(nav.operation.outputIndex*tensor.cols+nav.operation.termIndex);
+      coordinatorRef.current?.setDetail({
+        layer: t.layer,
+        stage,
+        outputIndex: nav.operation.outputIndex,
+        lod: 4,
+      });
     }
     setExplorerFitToken(x=>x+1);
   }
@@ -986,6 +1122,33 @@ export function App() {
     if (positionA === baseA && positionB === baseB) return;
     setResult((p) => (p && p.sensitivityReady ? { ...p, sensitivityReady: false } : p));
   }, [positionA, positionB, result?.ok, result?.runId, result?.positionA, result?.positionB, result?.a, result?.b, result?.sensitivityReady]);
+
+  useEffect(() => {
+    const key = currentPairKey();
+    if (diffPairKey.current && key !== diffPairKey.current) {
+      cancelAnalyses();
+      setDiffStatus("Ranking cleared after the inspected token changed.");
+    }
+    const live = liveSensRef.current;
+    const keyA = displayed?.A.source ? `${sourceCacheKey(displayed.A.source)}:fd:h=0.002:central-v1` : null;
+    const keyB = displayed?.B.source ? `${sourceCacheKey(displayed.B.source)}:fd:h=0.002:central-v1` : null;
+    const pA = displayed?.A.snapshot?.position ?? displayed?.A.source?.p ?? null;
+    const pB = displayed?.B.snapshot?.position ?? displayed?.B.source?.p ?? null;
+    if (live.A && live.keyA && keyA && live.keyA !== keyA && live.pA === pA) {
+      liveSensRef.current = { ...live, keyA, keyB: keyB ?? live.keyB };
+      setLiveSensTick((n) => n + 1);
+    } else if ((live.keyA && keyA && live.keyA !== keyA) || (live.keyB && keyB && live.keyB !== keyB) || (live.pA != null && pA != null && live.pA !== pA) || (live.pB != null && pB != null && live.pB !== pB)) {
+      liveSensRef.current = { keyA: null, keyB: null, pA: null, pB: null, A: null, B: null };
+      setLiveSensTick((n) => n + 1);
+      workerRef.current?.postMessage({ type: "cancelAnalysis", requestId: diffReq.current });
+    }
+  }, [cancelAnalyses, currentPairKey, displayed?.A.source, displayed?.B.source, displayed?.frameId]);
+
+  useEffect(() => {
+    if (timelineSnap.playback === "playing" || timelineSnap.playback === "scrubbing") {
+      cancelAnalyses();
+    }
+  }, [cancelAnalyses, timelineSnap.playback]);
 
   const reset = useCallback(() => {
     setPromptA(DEFAULT_A);
@@ -1331,7 +1494,7 @@ export function App() {
                 />
               ) : null}
               {viewMode === "fibers" && explorerSelected?.stage == null ? (
-                <div data-testid="sensitivity-inspector">
+                <div data-testid="sensitivity-inspector" data-sensitivity-ready={sensView ? "1" : "0"}>
                   <div className="gc-inspector-head">
                     <span className="gc-inspector-title">SENSITIVITY</span>
                     {selection ? <span className="gc-inspector-crumb">L{selection.layer} / Dim {selection.dim}</span> : null}
@@ -1339,7 +1502,8 @@ export function App() {
                   {selection && selDetail ? (
                     <>
                       <p className="gc-inspector-meta">
-                        x(A)={selDetail.xA.toFixed(4)} · x(B)={selDetail.xB.toFixed(4)} · Δx={selDetail.dx.toFixed(4)}
+                        x(A)={selDetail.xA.toFixed(4)}
+                        {Number.isFinite(selDetail.xB) ? ` · x(B)=${selDetail.xB.toFixed(4)} · Δx=${selDetail.dx.toFixed(4)}` : " · B N/A"}
                       </p>
                       <h4>Incoming</h4>
                       {selDetail.incoming.slice(0, 8).map((e) => (
@@ -1378,7 +1542,7 @@ export function App() {
                         ? "Waiting for inspection frame…"
                         : null
                   }
-                  onPickToken={pickToken}
+                  onPickToken={pickInspectToken}
                   onHeadChange={(h) => {
                     setAttHead(h);
                     setExplorerHead(h);
@@ -1468,26 +1632,14 @@ export function App() {
                   }}
                   onCancel={() => workerRef.current?.postMessage({ type: "cancelAnalysis", requestId: diffReq.current })}
                   onOpen={openDiffHit}
-                  onUsedBy={(hit, j) => {
-                    const i = hit.target.termIndex ?? 0;
+                  onUsedBy={(hit) => {
+                    const i = hit.target.outputIndex ?? hit.target.flat;
+                    if (i == null) return;
                     setDiffMetric("contribution");
-                    setDiffRow(String(j));
+                    setDiffRow("");
                     setDiffCol(String(i));
-                    refreshDiff("contribution", String(j), String(i));
-                    openDiffHit({
-                      ...hit,
-                      metric: "contribution",
-                      address: `L${hit.target.layer}/s10/j=${j}/i=${i}`,
-                      target: {
-                        ...hit.target,
-                        ownerId: `block/${hit.target.layer}/10`,
-                        stage: 10,
-                        baseLod: 4,
-                        outputIndex: j,
-                        termIndex: i,
-                        flat: j * 64 + i,
-                      },
-                    });
+                    setDiffCursor(0);
+                    refreshDiff("contribution", "", String(i), 0);
                   }}
                 />
               ) : null}
@@ -1516,7 +1668,7 @@ export function App() {
                   const n = nodeById(buildModelGraph(), id);
                   if (n) onExplorerSelect(n);
                 }}
-                onPickToken={pickToken}
+                onPickToken={pickInspectToken}
                 onHeadChange={(h) => {
                   setExplorerHead(h);
                   setAttHead(h);
@@ -1549,14 +1701,41 @@ export function App() {
               <button
                 type="button"
                 data-testid="compute-sensitivity"
-                disabled={!result?.ok || running || generateLive}
+                disabled={
+                  running ||
+                  inspectionState.computeBlocked ||
+                  (generateLive
+                    ? timelineSnap.playback !== "paused" || !displayed?.A.source
+                    : !result?.ok)
+                }
                 onClick={() => {
-                  if (!workerRef.current || !result?.ok) return;
+                  if (!workerRef.current) return;
+                  const frame = displayedRef.current;
+                  if (generateLive) {
+                    if (!frame?.A.source || timelineSnap.playback !== "paused") return;
+                    const runId = timelineSnap.runId ?? 0;
+                    analysisRunIdRef.current = runId;
+                    workerRef.current.postMessage({
+                      type: "computeFibers",
+                      runId,
+                      positionA: frame.A.source.p,
+                      positionB: frame.B.source?.p ?? frame.A.source.p,
+                      sourceA: frame.A.source,
+                      sourceB: frame.B.source ?? undefined,
+                      sides: frame.B.source ? "AB" : "A",
+                    });
+                    return;
+                  }
+                  if (!result?.ok) return;
+                  analysisRunIdRef.current = result.runId;
                   workerRef.current.postMessage({
                     type: "computeFibers",
                     runId: result.runId,
                     positionA,
                     positionB,
+                    sourceA: frame?.A.source ?? undefined,
+                    sourceB: frame?.B.source ?? undefined,
+                    sides: "AB",
                   });
                 }}
               >
@@ -1591,11 +1770,11 @@ export function App() {
                 ))}
               </select>
               <select aria-label="Attention head" value={attHead} onChange={(e) => setAttHead(Number(e.target.value))}>
-                {pair?.a?.attention.map((_, h) => (
+                {Array.from({ length: 8 }, (_, h) => (
                   <option key={h} value={h}>
                     H{h}
                   </option>
-                )) ?? null}
+                ))}
               </select>
             </>
           )}

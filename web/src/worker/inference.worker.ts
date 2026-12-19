@@ -9,11 +9,13 @@ import {
   getCachedKv,
   getCachedPosition,
   getCachedSensitivity,
+  getCachedSourceSensitivity,
   getCachedTrace,
   inspectionCacheStats,
   putCachedKv,
   putCachedPosition,
   putCachedSensitivity,
+  putCachedSourceSensitivity,
   putCachedTrace,
   resetInspectionCounters,
 } from "../inspection/cache";
@@ -26,7 +28,7 @@ import {
   resolveSourceMeta,
   type InspectionHost,
 } from "./inspectionService.ts";
-import { parseSourceRef, kvRangeError } from "../inspection/sourceRef.ts";
+import { parseSourceRef, kvRangeError, sourceCacheKey, type SourceRef } from "../inspection/sourceRef.ts";
 import { snapshotFromCapture } from "../inspection/snapshotAdapter.ts";
 import { INSPECTION_MODEL_KEY } from "../inspection/sourceRef.ts";
 import { softmaxTop5FromLogits } from "../inspection/distribution";
@@ -149,7 +151,21 @@ let activeRunId = 0;
 let cancelRunId: number | null = null;
 let analysisGen = 0;
 let fibersCancelRunId: number | null = null;
+let fibersCancelRequested = false;
 let fibersRunning = false;
+let heavySerial = 0;
+const FD_METHOD_KEY = "fd:h=0.002:central-v1";
+
+function invalidateHeavyAnalyses() {
+  heavySerial += 1;
+  analysisGen += 1;
+  fibersCancelRequested = true;
+}
+
+function heavyRequestStale(msg: WorkerIn): boolean {
+  const serial = (msg as WorkerIn & { __heavySerial?: number }).__heavySerial;
+  return serial != null && serial !== heavySerial;
+}
 let lastCompare:
   | {
       runId: number;
@@ -492,6 +508,15 @@ function blockOutputsFromSnap(snap: PositionSnapshot, nLayers: number, dim: numb
   return out;
 }
 
+function fdCacheKey(source: SourceRef | undefined, sessionId: number, position: number): string {
+  if (source) return `${sourceCacheKey(source)}:${FD_METHOD_KEY}`;
+  return `session:${sessionId}:${position}:${FD_METHOD_KEY}`;
+}
+
+function sensitivityCancelled(runId: number): boolean {
+  return fibersCancelRequested || fibersCancelRunId === runId;
+}
+
 async function runSensitivityJob(
   sessionId: number,
   ids: number[],
@@ -499,74 +524,118 @@ async function runSensitivityJob(
   blocks: Float32Array,
   runId: number,
   side: "A" | "B",
+  source?: SourceRef,
 ): Promise<Float32Array | { error: string; timingMs: number }> {
   if (!mod) return { error: "module not ready", timingMs: 0 };
-  const cached = getCachedSensitivity(sessionId, position);
+  const cacheKey = fdCacheKey(source, sessionId, position);
+  const cached = getCachedSourceSensitivity(cacheKey) ?? getCachedSensitivity(sessionId, position);
   if (cached) return cached;
 
   const prefix = normalizeIds(ids).slice(0, position + 1);
   const t0 = performance.now();
-  let start = mod.startSensitivityBlocks(toVectorInt(prefix), toVectorFloat(blocks));
-  if (start.error) start = mod.startSensitivity(toVectorInt(prefix));
-  if (start.error) return { error: start.error, timingMs: performance.now() - t0 };
-  const sensHandle = start.sensitivity;
+  let started = false;
+  try {
+    let start = mod.startSensitivityBlocks(toVectorInt(prefix), toVectorFloat(blocks));
+    if (start.error) start = mod.startSensitivity(toVectorInt(prefix));
+    if (start.error) return { error: start.error, timingMs: performance.now() - t0 };
+    started = true;
+    const sensHandle = start.sensitivity;
 
-  let done = 0;
-  let progressed = 0;
-  while (!done) {
-    if (fibersCancelRunId === runId) {
-      mod.freeSensitivity();
-      return { error: "cancelled", timingMs: performance.now() - t0 };
+    let done = 0;
+    let progressed = 0;
+    while (!done) {
+      if (sensitivityCancelled(runId)) {
+        return { error: "cancelled", timingMs: performance.now() - t0 };
+      }
+      const step = mod.stepSensitivity(SENS_STEP_CHUNK);
+      if (step.error) {
+        return { error: step.error, timingMs: performance.now() - t0 };
+      }
+      done = step.done;
+      progressed = Math.min(SENS_PAIRS_TOTAL, progressed + SENS_STEP_CHUNK);
+      const fraction = progressed / SENS_PAIRS_TOTAL;
+      const progress: WorkerOut = {
+        type: "sensitivityProgress",
+        runId,
+        side,
+        fraction,
+        message: `Computing fibers ${side}… ${Math.round(fraction * 100)}%`,
+      };
+      self.postMessage(progress);
+      await yieldToWorker();
     }
-    const step = mod.stepSensitivity(SENS_STEP_CHUNK);
-    if (step.error) {
-      mod.freeSensitivity();
-      return { error: step.error, timingMs: performance.now() - t0 };
-    }
-    done = step.done;
-    progressed = Math.min(SENS_PAIRS_TOTAL, progressed + SENS_STEP_CHUNK);
-    const fraction = progressed / SENS_PAIRS_TOTAL;
-    const progress: WorkerOut = {
-      type: "sensitivityProgress",
-      runId,
-      side,
-      fraction,
-      message: `Computing fibers ${side}… ${Math.round(fraction * 100)}%`,
-    };
-    self.postMessage(progress);
-    await yieldToWorker();
+    const live = embindToArray(mod.peekSensitivity());
+    const out = new Float32Array(live.length ? live : embindToArray(sensHandle));
+    putCachedSourceSensitivity(cacheKey, out);
+    putCachedSensitivity(sessionId, position, out);
+    return out;
+  } finally {
+    if (started) mod.freeSensitivity();
   }
-  const live = embindToArray(mod.peekSensitivity());
-  const out = new Float32Array(live.length ? live : embindToArray(sensHandle));
-  mod.freeSensitivity();
-  putCachedSensitivity(sessionId, position, out);
-  return out;
+}
+
+type FdSidePack = {
+  sessionId: number;
+  ids: number[];
+  position: number;
+  blocks: Float32Array;
+  source?: SourceRef;
+  key: string;
+};
+
+function resolveFdSide(source: SourceRef | undefined, sessionId: number, position: number, ids: number[]): FdSidePack | { error: string } {
+  if (source) {
+    const resolved = resolveInspection(inspectionHost(), source);
+    if ("error" in resolved) return resolved;
+    return {
+      sessionId: resolved.sessionId,
+      ids: resolved.session.ids,
+      position: resolved.position,
+      blocks: blockOutputsFromSnap(resolved.snapshot, 5, 64),
+      source,
+      key: fdCacheKey(source, resolved.sessionId, resolved.position),
+    };
+  }
+  const snap = loadCapture(sessionId, position);
+  if ("error" in snap) return snap;
+  return {
+    sessionId,
+    ids,
+    position,
+    blocks: blockOutputsFromSnap(snap, 5, 64),
+    key: fdCacheKey(undefined, sessionId, position),
+  };
 }
 
 async function runFibersPipeline(
   runId: number,
-  sideA: InspectionSideResult,
-  sideB: InspectionSideResult,
+  sideA: FdSidePack,
+  sideB: FdSidePack | null,
   positionA: number,
   positionB: number,
+  sourceA?: SourceRef,
+  sourceB?: SourceRef,
 ) {
   if (fibersRunning) {
     fibersCancelRunId = runId;
+    fibersCancelRequested = true;
     let spin = 0;
     while (fibersRunning && spin++ < 4000) await yieldToWorker();
   }
   fibersRunning = true;
   fibersCancelRunId = null;
+  fibersCancelRequested = false;
   const t0 = performance.now();
 
   try {
   const sensA = await runSensitivityJob(
     sideA.sessionId,
-    sideA.run.ids,
+    sideA.ids,
     positionA,
-    sideA.run.blockOutputs,
+    sideA.blocks,
     runId,
     "A",
+    sourceA,
   );
   if ("error" in sensA && sensA.error !== "cancelled") {
     self.postMessage({
@@ -577,15 +646,37 @@ async function runFibersPipeline(
     } satisfies WorkerOut);
     return;
   }
-  if ("error" in sensA) return;
+  if ("error" in sensA) {
+    self.postMessage({
+      type: "sensitivityDone",
+      runId,
+      ok: false,
+      error: "cancelled",
+    } satisfies WorkerOut);
+    return;
+  }
+
+  if (!sideB) {
+    self.postMessage({
+      type: "sensitivityDone",
+      runId,
+      ok: true,
+      sensitivityA: sensA,
+      timingMs: performance.now() - t0,
+      sourceKeyA: sourceA ? sideA.key : undefined,
+      pA: positionA,
+    } satisfies WorkerOut);
+    return;
+  }
 
   const sensB = await runSensitivityJob(
     sideB.sessionId,
-    sideB.run.ids,
+    sideB.ids,
     positionB,
-    sideB.run.blockOutputs,
+    sideB.blocks,
     runId,
     "B",
+    sourceB,
   );
   const timingMs = performance.now() - t0;
   if ("error" in sensB) {
@@ -606,6 +697,10 @@ async function runFibersPipeline(
     sensitivityA: sensA,
     sensitivityB: sensB,
     timingMs,
+    sourceKeyA: sourceA ? sideA.key : undefined,
+    sourceKeyB: sourceB ? sideB.key : undefined,
+    pA: positionA,
+    pB: positionB,
   } satisfies WorkerOut);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
@@ -667,6 +762,8 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
     if (msg.type === "cancel") {
       cancelRunId = msg.runId;
       fibersCancelRunId = msg.runId;
+      fibersCancelRequested = true;
+      analysisGen += 1;
       return;
     }
     if (msg.type === "capturePosition") {
@@ -774,29 +871,42 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
     if (msg.type === "computeSensitivity") {
       await ensureEngine();
       const req = msg;
-      fibersRunning = true;
-      try {
-      if (!lastCompare || lastCompare.runId !== req.runId) return;
-      const sidePack = req.side === "A" ? lastCompare.sideA : lastCompare.sideB;
-      const sessionId = req.sessionId;
-      const snap = loadCapture(sessionId, req.position);
-      if ("error" in snap) {
+      if (heavyRequestStale(req)) {
         self.postMessage({
           type: "sensitivityDone",
           runId: req.runId,
           ok: false,
-          error: snap.error,
+          error: "cancelled",
         } satisfies WorkerOut);
         return;
       }
-      const blocks = blockOutputsFromSnap(snap, 5, 64);
+      fibersRunning = true;
+      fibersCancelRequested = false;
+      try {
+      const parsed = req.source ? parseSourceRef(req.source) : null;
+      const source = parsed && parsed.ok ? parsed.ref : undefined;
+      const fallbackIds =
+        lastCompare && lastCompare.runId === req.runId
+          ? normalizeIds((req.side === "A" ? lastCompare.sideA : lastCompare.sideB).run.ids)
+          : [];
+      const pack = resolveFdSide(source, req.sessionId, req.position, fallbackIds);
+      if ("error" in pack) {
+        self.postMessage({
+          type: "sensitivityDone",
+          runId: req.runId,
+          ok: false,
+          error: pack.error,
+        } satisfies WorkerOut);
+        return;
+      }
       const sens = await runSensitivityJob(
-        sessionId,
-        normalizeIds(sidePack.run.ids),
-        req.position,
-        blocks,
+        pack.sessionId,
+        pack.ids,
+        pack.position,
+        pack.blocks,
         req.runId,
         req.side,
+        pack.source,
       );
       if ("error" in sens) {
         self.postMessage({
@@ -809,57 +919,93 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
       }
       const patch =
         req.side === "A"
-          ? { sensitivityA: sens, sensitivityB: lastCompare.sideB.run.sensitivity }
-          : { sensitivityA: lastCompare.sideA.run.sensitivity, sensitivityB: sens };
+          ? { sensitivityA: sens, sensitivityB: lastCompare?.sideB.run.sensitivity }
+          : { sensitivityA: lastCompare?.sideA.run.sensitivity, sensitivityB: sens };
       self.postMessage({
         type: "sensitivityDone",
         runId: req.runId,
         ok: true,
         ...patch,
         timingMs: 0,
+        sourceKeyA: req.side === "A" ? pack.key : undefined,
+        sourceKeyB: req.side === "B" ? pack.key : undefined,
+        pA: req.side === "A" ? pack.position : undefined,
+        pB: req.side === "B" ? pack.position : undefined,
       } satisfies WorkerOut);
       return;
       } finally {
         fibersRunning = false;
+        try {
+          mod?.freeSensitivity();
+        } catch {
+          /* already freed */
+        }
       }
     }
     if (msg.type === "computeFibers") {
       await ensureEngine();
       const req = msg;
-      if (!lastCompare || lastCompare.runId !== req.runId) {
+      if (heavyRequestStale(req)) {
         self.postMessage({
           type: "sensitivityDone",
           runId: req.runId,
           ok: false,
-          error: "stale compare (runId)",
+          error: "cancelled",
         } satisfies WorkerOut);
         return;
       }
-      if (heldSessionA == null || heldSessionB == null) {
+      const sourceA = req.sourceA && parseSourceRef(req.sourceA).ok ? (parseSourceRef(req.sourceA) as { ok: true; ref: SourceRef }).ref : undefined;
+      const sourceB = req.sourceB && parseSourceRef(req.sourceB).ok ? (parseSourceRef(req.sourceB) as { ok: true; ref: SourceRef }).ref : undefined;
+      const wantB = req.sides !== "A" && (!!sourceB || (!sourceA && !!lastCompare));
+      let packA: FdSidePack | { error: string };
+      let packB: FdSidePack | { error: string } | null = null;
+      if (sourceA) {
+        packA = resolveFdSide(sourceA, 0, req.positionA, []);
+        if (wantB && sourceB) packB = resolveFdSide(sourceB, 0, req.positionB, []);
+      } else {
+        if (!lastCompare || lastCompare.runId !== req.runId) {
+          self.postMessage({
+            type: "sensitivityDone",
+            runId: req.runId,
+            ok: false,
+            error: "stale compare (runId)",
+          } satisfies WorkerOut);
+          return;
+        }
+        if (heldSessionA == null || (wantB && heldSessionB == null)) {
+          self.postMessage({
+            type: "sensitivityDone",
+            runId: req.runId,
+            ok: false,
+            error: "missing inspection session",
+          } satisfies WorkerOut);
+          return;
+        }
+        packA = resolveFdSide(undefined, heldSessionA, req.positionA, normalizeIds(lastCompare.sideA.run.ids));
+        if (wantB && heldSessionB != null) {
+          packB = resolveFdSide(undefined, heldSessionB, req.positionB, normalizeIds(lastCompare.sideB.run.ids));
+        }
+      }
+      if ("error" in packA || (packB && "error" in packB)) {
+        const packError = "error" in packA ? packA.error : packB && "error" in packB ? packB.error : "FD resolve failed";
         self.postMessage({
           type: "sensitivityDone",
           runId: req.runId,
           ok: false,
-          error: "missing inspection session",
+          error: packError,
         } satisfies WorkerOut);
         return;
       }
-      const snapA = loadCapture(heldSessionA, req.positionA);
-      const snapB = loadCapture(heldSessionB, req.positionB);
-      if ("error" in snapA || "error" in snapB) {
-        self.postMessage({
-          type: "sensitivityDone",
-          runId: req.runId,
-          ok: false,
-          error: "error" in snapA ? snapA.error : snapB.error,
-        } satisfies WorkerOut);
-        return;
-      }
-      const blocksA = blockOutputsFromSnap(snapA, 5, 64);
-      const blocksB = blockOutputsFromSnap(snapB, 5, 64);
-      const sideA = { ...lastCompare.sideA, run: { ...lastCompare.sideA.run, blockOutputs: blocksA } };
-      const sideB = { ...lastCompare.sideB, run: { ...lastCompare.sideB.run, blockOutputs: blocksB } };
-      void runFibersPipeline(req.runId, sideA, sideB, req.positionA, req.positionB);
+      const sideB = packB && !("error" in packB) ? packB : null;
+      await runFibersPipeline(
+        req.runId,
+        packA,
+        sideB,
+        packA.position,
+        sideB ? sideB.position : packA.position,
+        sourceA,
+        sourceB,
+      );
       return;
     }
     if (msg.type === "inspectTensor") {
@@ -1013,13 +1159,22 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
       return;
     }
     if (msg.type === "cancelAnalysis") {
-      analysisGen += 1;
       return;
     }
     if (msg.type === "analyzeDifferences") {
       await ensureEngine();
       const req = msg;
-      const gen = ++analysisGen;
+      if (heavyRequestStale(req)) {
+        self.postMessage({
+          type: "analyzeDifferences",
+          requestId: req.requestId,
+          runId: req.runId,
+          ok: false,
+          error: "cancelled",
+        } satisfies WorkerOut);
+        return;
+      }
+      const gen = analysisGen;
       let snapA: PositionSnapshot | { error: string };
       let snapB: PositionSnapshot | { error: string };
       if (req.sourceA && req.sourceB) {
@@ -1052,7 +1207,7 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
         layer: req.layer,
         stage: req.stage,
         control: {
-          aborted: () => gen !== analysisGen,
+          aborted: () => gen !== analysisGen || heavyRequestStale(req),
           tick: () => new Promise((resolve) => setTimeout(resolve, 0)),
         },
       });
@@ -1069,7 +1224,10 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
       if (!req.metrics.includes("contribution")) report.linearPairs = linearPairCount();
       if (mod) {
         for (const hit of report.hits) {
-          if ((hit.metric === "probability" || hit.metric === "logit") && hit.target.outputIndex != null) {
+          if (
+            hit.target.outputIndex != null &&
+            (hit.metric === "probability" || hit.metric === "logit" || (hit.target.layer < 0 && hit.target.stage === 19))
+          ) {
             hit.token = mod.decodeToken(0, hit.target.outputIndex);
           }
         }
@@ -1361,7 +1519,35 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
   }
 }
 
+function noteIncomingWorkerMessage(msg: WorkerIn) {
+  if (msg.type === "cancelAnalysis") {
+    invalidateHeavyAnalyses();
+    return;
+  }
+  if (msg.type === "cancel") {
+    cancelRunId = msg.runId;
+    fibersCancelRunId = msg.runId;
+    invalidateHeavyAnalyses();
+    return;
+  }
+  if (
+    msg.type === "genPlay" ||
+    msg.type === "genSeek" ||
+    msg.type === "genCancel" ||
+    msg.type === "genStart" ||
+    msg.type === "compare"
+  ) {
+    invalidateHeavyAnalyses();
+    return;
+  }
+  if (msg.type === "analyzeDifferences" || msg.type === "computeFibers" || msg.type === "computeSensitivity") {
+    (msg as WorkerIn & { __heavySerial?: number }).__heavySerial = ++heavySerial;
+    fibersCancelRequested = false;
+  }
+}
+
 self.onmessage = (ev: MessageEvent<WorkerIn>) => {
+  noteIncomingWorkerMessage(ev.data);
   workerInbox = workerInbox.then(() => handleWorkerMessage(ev.data));
 };
 

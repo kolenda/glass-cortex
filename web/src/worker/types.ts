@@ -20,6 +20,9 @@ export type ComputeFibersRequest = {
   runId: number;
   positionA: number;
   positionB: number;
+  sourceA?: SourceRef;
+  sourceB?: SourceRef;
+  sides?: "A" | "AB";
 };
 
 /** GC.3: FD for one inspection session + token position (cache key sessionId:p). */
@@ -227,6 +230,10 @@ export type SensitivityDoneMessage = {
   sensitivityA?: Float32Array;
   sensitivityB?: Float32Array;
   timingMs?: number;
+  sourceKeyA?: string;
+  sourceKeyB?: string;
+  pA?: number;
+  pB?: number;
 };
 
 export type ProgressMessage = {
@@ -316,7 +323,7 @@ export type AnalyzeDifferencesRequest = {
   sourceB?: SourceRef;
   layer?: number;
   stage?: number;
-  metrics: ("signFlip" | "contribution" | "activation" | "attention" | "logit")[];
+  metrics: ("signFlip" | "contribution" | "activation" | "attention" | "score" | "logit" | "probability")[];
   filters?: { minAbs?: number; row?: number; col?: number; signOnly?: boolean; relative?: boolean };
   limit?: number;
   cursor?: number;

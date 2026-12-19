@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { analyzeDifferences, describeHit, isSignFlip, linearPairCount } from "./differences.ts";
+import { analyzeDifferences, describeHit, isSignFlip, linearPairCount, navigationForHit } from "./differences.ts";
 import { weightRoundTrip, physicalKvFromQuery, queryIndexForKv, attentionFlat, splitAttentionFlat, woHeadDim } from "./selectionAddress.ts";
 
 test("readable difference names keep the technical address", () => {
@@ -209,3 +209,198 @@ test("Next and Prev page a ranking longer than 50", async () => {
   assert.equal(exact.hits.length, 50);
   assert.equal(exact.nextCursor, undefined);
 });
+
+test("attention ranking uses each side stride and only common t", async () => {
+  const wA = 3;
+  const wB = 5;
+  const valuesA = new Float32Array(8 * wA);
+  const valuesB = new Float32Array(8 * wB);
+  valuesA[7 * wA + 2] = 0.9;
+  valuesB[7 * wB + 2] = 0.1;
+  valuesB[7 * wB + 4] = 0.8;
+  const snapA = {
+    sessionId: 1,
+    position: 2,
+    schemaVersion: 2,
+    floatCount: valuesA.length,
+    values: valuesA,
+    descriptors: [{ stage: 8, layer: 2, head: -1, offsetFloats: 0, rows: 8, cols: wA, rank: 2 }],
+    timingMs: 0,
+  };
+  const snapB = {
+    ...snapA,
+    position: 4,
+    floatCount: valuesB.length,
+    values: valuesB,
+    descriptors: [{ stage: 8, layer: 2, head: -1, offsetFloats: 0, rows: 8, cols: wB, rank: 2 }],
+  };
+  const report = await analyzeDifferences({
+    snapA,
+    snapB,
+    readWeight: () => new Float32Array(0),
+    metrics: ["attention"],
+    layer: 2,
+    limit: 5,
+  });
+  const hit = report.hits.find((h) => h.target.head === 7 && h.target.t === 2);
+  assert.ok(hit);
+  assert.equal(hit.a, Math.fround(0.9));
+  assert.equal(hit.b, Math.fround(0.1));
+  assert.ok(!report.hits.some((h) => h.target.t === 4));
+});
+
+test("sign-flip logit is not labeled as output projection W[j,i]", async () => {
+  const a = new Float32Array(512);
+  const b = new Float32Array(512);
+  a[378] = 1.25;
+  b[378] = -2.5;
+  const desc = [{ stage: 19, layer: -1, head: -1, offsetFloats: 0, rows: 512, cols: 1, rank: 1 }];
+  const snapA = { sessionId: 1, position: 14, schemaVersion: 2, floatCount: 512, values: a, descriptors: desc, timingMs: 0 };
+  const snapB = { ...snapA, values: b };
+  const report = await analyzeDifferences({
+    snapA,
+    snapB,
+    readWeight: () => new Float32Array(0),
+    metrics: ["signFlip"],
+    limit: 5,
+  });
+  const hit = report.hits.find((h) => h.target.outputIndex === 378 || h.target.flat === 378);
+  assert.ok(hit, "missing logit 378 sign flip");
+  assert.equal(hit.target.stage, 19);
+  assert.equal(hit.target.layer, -1);
+  assert.equal(hit.target.ownerId, "output/logits");
+  assert.equal(hit.target.outputIndex, 378);
+  assert.equal(hit.target.termIndex, undefined);
+  const text = describeHit(hit);
+  assert.match(text.title, /Logit/);
+  assert.match(text.title, /378/);
+  assert.doesNotMatch(text.title, /W\[378,\s*378\]/);
+  assert.doesNotMatch(text.title, /Output projection/);
+});
+
+test("sign-flip score label includes head and token", async () => {
+  const w = 15;
+  const valuesA = new Float32Array(8 * w);
+  const valuesB = new Float32Array(8 * w);
+  valuesA[6 * w + 7] = 1.01;
+  valuesB[6 * w + 7] = -11.98;
+  const desc = [{ stage: 7, layer: 1, head: -1, offsetFloats: 0, rows: 8, cols: w, rank: 2 }];
+  const snapA = { sessionId: 1, position: 14, schemaVersion: 2, floatCount: valuesA.length, values: valuesA, descriptors: desc, timingMs: 0 };
+  const snapB = { ...snapA, values: valuesB };
+  const report = await analyzeDifferences({
+    snapA,
+    snapB,
+    readWeight: () => new Float32Array(0),
+    metrics: ["signFlip"],
+    layer: 1,
+    limit: 5,
+  });
+  const hit = report.hits.find((h) => h.target.head === 6 && h.target.t === 7);
+  assert.ok(hit, "missing L1 H6 t7 score flip");
+  const text = describeHit(hit);
+  assert.match(text.title, /H6/);
+  assert.match(text.title, /t7|t=7/);
+  assert.doesNotMatch(text.title, /Scores\[7\]$/);
+});
+
+test("contribution addresses stay inside the weight shape", async () => {
+  const xA = new Float32Array(64);
+  const xB = new Float32Array(64);
+  xA[3] = 0.5;
+  xB[3] = -0.25;
+  const descX = [{ stage: 18, layer: -1, head: -1, offsetFloats: 0, rows: 64, cols: 1, rank: 1 }];
+  const logitsA = new Float32Array(512);
+  const logitsB = new Float32Array(512);
+  const snapA = {
+    sessionId: 1,
+    position: 0,
+    schemaVersion: 2,
+    floatCount: 64,
+    values: xA,
+    descriptors: descX,
+    timingMs: 0,
+  };
+  const snapB = { ...snapA, values: xB };
+  void logitsA;
+  void logitsB;
+  const report = await analyzeDifferences({
+    snapA,
+    snapB,
+    readWeight: (_id, _layer, r0) => {
+      const row = new Float32Array(64);
+      if (r0 === 378) row[3] = 0.2;
+      return row;
+    },
+    metrics: ["contribution"],
+    layer: -1,
+    stage: 19,
+    filters: { row: 378, col: 3 },
+    limit: 5,
+  });
+  assert.equal(report.hits.length, 1);
+  const hit = report.hits[0];
+  assert.equal(hit.metric, "contribution");
+  assert.equal(hit.target.outputIndex, 378);
+  assert.equal(hit.target.termIndex, 3);
+  assert.ok(hit.target.outputIndex < 512);
+  assert.ok(hit.target.termIndex < 64);
+  const text = describeHit(hit);
+  assert.match(text.title, /W\[378,3\]/);
+  assert.doesNotMatch(text.title, /W\[378,378\]/);
+});
+
+test("describeHit distinguishes activation, score, logit and contribution", () => {
+  const score = describeHit({
+    metric: "signFlip",
+    groupKey: "act:1:7",
+    address: "L1/s7/h=6/t=7",
+    a: 1,
+    b: -1,
+    delta: -2,
+    signFlip: true,
+    target: { ownerId: "block/1/7", layer: 1, stage: 7, baseLod: 3, head: 6, t: 7, flat: 6 * 15 + 7 },
+  });
+  assert.match(score.title, /Scores/);
+  assert.match(score.title, /H6/);
+  const logit = describeHit({
+    metric: "signFlip",
+    groupKey: "act:-1:19",
+    address: "logit/378",
+    a: 1,
+    b: -1,
+    delta: -2,
+    signFlip: true,
+    target: { ownerId: "output/logits", layer: -1, stage: 19, baseLod: 3, outputIndex: 378, flat: 378 },
+  });
+  assert.match(logit.title, /Logit/);
+  assert.doesNotMatch(logit.title, /W\[/);
+  const nav = navigationForHit({
+    metric: "signFlip",
+    groupKey: "act:-1:19",
+    address: "logit/378",
+    a: 1,
+    b: -1,
+    delta: -2,
+    signFlip: true,
+    target: { ownerId: "output/logits", layer: -1, stage: 19, baseLod: 3, outputIndex: 378, flat: 378 },
+  });
+  assert.equal(nav.ownerId, "output/logits");
+  assert.equal(nav.operation?.outputIndex, 378);
+  assert.equal(nav.operation?.termIndex, undefined);
+  const scoreNav = navigationForHit({
+    metric: "signFlip",
+    groupKey: "act:1:7",
+    address: "L1/s7/h=6/t=7",
+    a: 1,
+    b: -1,
+    delta: -2,
+    signFlip: true,
+    target: { ownerId: "block/1/7", layer: 1, stage: 7, baseLod: 3, head: 6, t: 7, flat: 6 * 15 + 7 },
+  });
+  assert.equal(scoreNav.ownerId, "block/1/7");
+  assert.equal(scoreNav.head, 6);
+  assert.equal(scoreNav.layer, 1);
+  assert.equal(scoreNav.operation?.outputIndex, 6 * 15 + 7);
+});
+
+

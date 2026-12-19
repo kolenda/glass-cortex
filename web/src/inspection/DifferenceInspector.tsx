@@ -1,4 +1,4 @@
-import { describeHit, type DiffHit, type DiffMetric } from "./differences";
+import { canUsedBy, describeHit, type DiffHit, type DiffMetric } from "./differences";
 
 type Scope = "model" | "block" | "component" | "tensor";
 
@@ -21,7 +21,7 @@ type Props = {
   onPrev: () => void;
   onNext: () => void;
   onOpen: (hit: DiffHit) => void;
-  onUsedBy: (hit: DiffHit, row: number) => void;
+  onUsedBy: (hit: DiffHit) => void;
   onCancel: () => void;
 };
 
@@ -63,13 +63,13 @@ export function DifferenceInspector(props: Props) {
           />
           Relative within tensor
         </label>
-        <label>
+        <label className="gc-diff-index">
           j
-          <input aria-label="Output index j" value={props.row} onChange={(e) => props.onRow(e.target.value)} />
+          <input aria-label="Output index j" data-testid="diff-row" value={props.row} onChange={(e) => props.onRow(e.target.value)} />
         </label>
-        <label>
+        <label className="gc-diff-index">
           i
-          <input aria-label="Input index i" value={props.col} onChange={(e) => props.onCol(e.target.value)} />
+          <input aria-label="Input index i" data-testid="diff-col" value={props.col} onChange={(e) => props.onCol(e.target.value)} />
         </label>
         <button type="button" onClick={props.onRefresh}>Update</button>
         <button type="button" data-testid="diff-cancel" onClick={props.onCancel}>Cancel</button>
@@ -84,8 +84,8 @@ export function DifferenceInspector(props: Props) {
               <button type="button" data-testid="diff-hit" title={text.tip} onClick={() => props.onOpen(hit)}>
                 {text.title} Δ={deltaText(hit)}
               </button>
-              {hit.metric === "signFlip" ? (
-                <button type="button" data-testid="diff-used-by" onClick={() => props.onUsedBy(hit, Number(props.row))}>
+              {canUsedBy(hit) ? (
+                <button type="button" data-testid="diff-used-by" onClick={() => props.onUsedBy(hit)}>
                   Used by
                 </button>
               ) : null}

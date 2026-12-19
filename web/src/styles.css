@@ -600,6 +600,31 @@ label.chk {
 .gc-diff-controls input {
   width: 3.2rem;
 }
+.gc-diff-index {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  color: var(--gc-text);
+  font-size: 0.78rem;
+}
+.gc-diff-controls input[data-testid="diff-row"],
+.gc-diff-controls input[data-testid="diff-col"] {
+  width: 3.4rem;
+  min-height: 1.55rem;
+  padding: 0.12rem 0.35rem;
+  color: var(--gc-text);
+  background: rgba(8, 14, 22, 0.96);
+  border: 1px solid var(--gc-border-subtle);
+  border-radius: 4px;
+}
+.gc-diff-list button[data-testid="diff-hit"] {
+  color: var(--gc-text);
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+}
 .gc-diff-list {
   max-height: 180px;
   overflow: auto;

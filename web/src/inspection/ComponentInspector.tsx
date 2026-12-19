@@ -43,6 +43,30 @@ type Props = {
   traceTermIndex?: number;
 };
 
+function pairDiffViews(
+  viewA: { values: Float32Array; rows: number; cols: number },
+  viewB: { values: Float32Array; rows: number; cols: number },
+  stage: number | undefined,
+): { values: Float32Array; rows: number; cols: number } | null {
+  if (viewA.values.length === viewB.values.length && viewA.cols === viewB.cols) {
+    const d = new Float32Array(viewA.values.length);
+    for (let i = 0; i < d.length; i++) d[i] = viewB.values[i] - viewA.values[i];
+    return { values: d, rows: viewA.rows, cols: viewA.cols };
+  }
+  if (stage === 7 || stage === 8) {
+    const cols = Math.min(viewA.cols, viewB.cols);
+    const rows = Math.min(viewA.rows, viewB.rows);
+    const d = new Float32Array(rows * cols);
+    for (let r = 0; r < rows; r++) {
+      for (let t = 0; t < cols; t++) {
+        d[r * cols + t] = viewB.values[r * viewB.cols + t] - viewA.values[r * viewA.cols + t];
+      }
+    }
+    return { values: d, rows, cols };
+  }
+  return viewA;
+}
+
 function viewForStage(
   snap: PositionSnapshot,
   layer: number,
@@ -53,12 +77,12 @@ function viewForStage(
   const d = snap.descriptors.find((x) => x.stage === stage && x.layer === layer);
   if (!d) return null;
   if (stage === 8 || stage === 7) {
-    const cols = w;
+    const cols = d.cols > 0 ? d.cols : w;
     const rows = head >= 0 ? 1 : d.rows;
-    const n = head >= 0 ? w : d.rows * w;
+    const n = head >= 0 ? cols : d.rows * cols;
     const values =
       head >= 0
-        ? snap.values.subarray(d.offsetFloats + head * w, d.offsetFloats + head * w + w)
+        ? snap.values.subarray(d.offsetFloats + head * cols, d.offsetFloats + head * cols + cols)
         : snap.values.subarray(d.offsetFloats, d.offsetFloats + n);
     return { values, rows, cols };
   }
@@ -131,16 +155,8 @@ export function ComponentInspector({
   const displayView =
     dataSide === "B" && viewB
       ? viewB
-      : dataSide === "diff" && viewA && viewB && viewB.values.length === viewA.values.length
-        ? {
-            values: (() => {
-              const d = new Float32Array(viewA.values.length);
-              for (let i = 0; i < d.length; i++) d[i] = viewB.values[i] - viewA.values[i];
-              return d;
-            })(),
-            rows: viewA.rows,
-            cols: viewA.cols,
-          }
+      : dataSide === "diff" && viewA && viewB
+        ? pairDiffViews(viewA, viewB, stage)
         : viewA;
 
   const heatPres = viewA ? presentationGrid(viewA.rows, viewA.cols, viewA.values.length) : null;
