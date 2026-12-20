@@ -72,6 +72,16 @@ type SideRead = {
 
 const MODEL = "stories260K";
 const SCHEMA = 2;
+/** Runtime cap for `publishedFrames()` diagnostics; full frame history is not retained. */
+const MAX_PUBLISHED_FRAMES = 12;
+
+function dropPublishedHistory(frames: InspectionFrame[]): void {
+  frames.length = 0;
+}
+
+function trimPublishedFrames(frames: InspectionFrame[]): void {
+  while (frames.length > MAX_PUBLISHED_FRAMES) frames.shift();
+}
 
 function freezeSnapshot(snap: PositionSnapshot): PositionSnapshot {
   return {
@@ -399,6 +409,7 @@ export function createInspectionCoordinator(options: {
     }
     displayed = frame;
     frames.push(frame);
+    trimPublishedFrames(frames);
     stats.published += 1;
     maybeFetchParents(frame);
     pending = inflightSnapshots + inflightDetail > 0 || !!wanted || !!successor || !!detailWanted;
@@ -855,6 +866,7 @@ export function createInspectionCoordinator(options: {
     }
     displayed = frame;
     frames.push(frame);
+    trimPublishedFrames(frames);
     stats.published += 1;
     maybeFetchParents(frame);
     pending = inflightSnapshots + inflightDetail > 0 || !!wanted || !!successor;
@@ -899,6 +911,7 @@ export function createInspectionCoordinator(options: {
       epoch++;
       cancelInflightDetail();
       resetReads();
+      dropPublishedHistory(frames);
       displayed = requested = null;
       error = null;
       pending = run != null;
@@ -1030,6 +1043,7 @@ export function createInspectionCoordinator(options: {
       epoch += 1;
       bumpInspect();
       resetReads();
+      dropPublishedHistory(frames);
       displayed = null;
       error = null;
       sampling = false;

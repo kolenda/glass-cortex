@@ -202,7 +202,24 @@ async function loadModule(): Promise<GlassModule> {
   return create({ locateFile: (p) => (p.endsWith(".wasm") ? wasmUrl : p) });
 }
 
-type EmbindVec<T> = { size: () => number; get: (i: number) => T };
+type EmbindVec<T> = { size: () => number; get: (i: number) => T; delete?: () => void };
+
+/** Release a WASM embind vector once. Never call on handles already consumed by `takeEmbindArray`. */
+function releaseEmbind(value: unknown): void {
+  if (value && typeof (value as EmbindVec<unknown>).delete === "function") {
+    (value as EmbindVec<unknown>).delete!();
+  }
+}
+
+/** Copy to JS and transfer ownership (single `delete` on the embind handle).
+ *  The handle is consumed even if copying throws; mark it taken before calling. */
+function takeEmbindArray<T>(value: T[] | EmbindVec<T> | null | undefined): T[] {
+  return embindToArray(value, { release: true });
+}
+
+function releaseEmbindUnlessTaken(taken: boolean, value: unknown): void {
+  if (!taken) releaseEmbind(value);
+}
 
 type EmbindVectorInt = EmbindVec<number> & { push_back: (n: number) => void };
 type EmbindVectorFloat = EmbindVec<number> & { push_back: (n: number) => void };
@@ -221,13 +238,18 @@ function toVectorFloat(data: ArrayLike<number>): EmbindVectorFloat {
   return v;
 }
 
-function embindToArray<T>(value: T[] | EmbindVec<T>): T[] {
+function embindToArray<T>(value: T[] | EmbindVec<T> | null | undefined, opts?: { release?: boolean }): T[] {
+  if (value == null) return [];
   if (Array.isArray(value)) return value;
   if (value && typeof (value as EmbindVec<T>).size === "function") {
     const vec = value as EmbindVec<T>;
-    const out: T[] = [];
-    for (let i = 0; i < vec.size(); i++) out.push(vec.get(i));
-    return out;
+    try {
+      const out: T[] = [];
+      for (let i = 0; i < vec.size(); i++) out.push(vec.get(i));
+      return out;
+    } finally {
+      if (opts?.release) releaseEmbind(vec);
+    }
   }
   return [];
 }
@@ -246,16 +268,16 @@ function runGolden(text: string): RunResult | { error: string } {
   if (!mod) return { error: "module not ready" };
   const raw = mod.runPrompt(text);
   if (raw.error) return { error: raw.error };
-  const ids = embindToArray(raw.ids);
+  const ids = takeEmbindArray(raw.ids);
   const labels: string[] = [];
   let prev = 0;
   for (const id of ids) {
     labels.push(mod.decodeToken(prev, id));
     prev = id;
   }
-  const logits = new Float32Array(embindToArray(raw.logits));
-  const attention = embindToArray(raw.attention).map((row) =>
-    new Float32Array(embindToArray(row as number[] | EmbindVec<number>)),
+  const logits = new Float32Array(takeEmbindArray(raw.logits));
+  const attention = takeEmbindArray(raw.attention).map((row) =>
+    new Float32Array(takeEmbindArray(row as number[] | EmbindVec<number>)),
   );
   const lastId = ids[ids.length - 1] ?? 0;
   const emptySens = new Float32Array(SENS_FLOATS);
@@ -284,7 +306,7 @@ function tokenLabelsFromIds(ids: number[]): string[] {
 }
 
 function descFromEmbind(raw: TensorDescEmbind[] | EmbindVec<TensorDescEmbind>): TensorDescriptor[] {
-  const list = embindToArray(raw as TensorDescEmbind[] | EmbindVec<TensorDescEmbind>);
+  const list = takeEmbindArray(raw as TensorDescEmbind[] | EmbindVec<TensorDescEmbind>);
   return list.map((d) => ({
     stage: d.stage,
     layer: d.layer,
@@ -351,20 +373,31 @@ function loadCapturePacked(
   if (hit) return { snap: hit, fromCache: true };
   const capRaw = mod.capturePosition(sessionId, position);
   if (capRaw.error) return { error: capRaw.error };
-  const snap = snapshotFromCapture(
-    sessionId,
-    {
-      position: capRaw.position,
-      schemaVersion: capRaw.schemaVersion,
-      floatCount: capRaw.floatCount,
-      values: new Float32Array(embindToArray(capRaw.values)),
-      descriptors: descFromEmbind(capRaw.descriptors),
-    },
-    0,
-  );
-  if ("error" in snap) return snap;
-  putCachedPosition(snap);
-  return { snap, fromCache: false };
+  let valuesTaken = false;
+  let descTaken = false;
+  try {
+    valuesTaken = true;
+    const values = new Float32Array(takeEmbindArray(capRaw.values));
+    descTaken = true;
+    const descriptors = descFromEmbind(capRaw.descriptors);
+    const snap = snapshotFromCapture(
+      sessionId,
+      {
+        position: capRaw.position,
+        schemaVersion: capRaw.schemaVersion,
+        floatCount: capRaw.floatCount,
+        values,
+        descriptors,
+      },
+      0,
+    );
+    if ("error" in snap) return snap;
+    putCachedPosition(snap);
+    return { snap, fromCache: false };
+  } finally {
+    releaseEmbindUnlessTaken(valuesTaken, capRaw.values);
+    releaseEmbindUnlessTaken(descTaken, capRaw.descriptors);
+  }
 }
 
 function inspectionHost(): InspectionHost {
@@ -375,11 +408,25 @@ function inspectionHost(): InspectionHost {
     captureCompare: (sessionId, position) => loadCapturePacked(sessionId, position),
     readWeightTile: (weightId, layer, r0, r1, c0, c1) => {
       const raw = mod!.readWeightTile(weightId, layer, r0, r1, c0, c1);
-      return { data: embindToArray(raw.data), error: raw.error };
+      let taken = false;
+      try {
+        taken = true;
+        const data = takeEmbindArray(raw.data);
+        return { data, error: raw.error };
+      } finally {
+        releaseEmbindUnlessTaken(taken, raw.data);
+      }
     },
     readKvSlice: (sessionId, layer, kind, kvHead, t0, t1, queryPosition) => {
       const raw = mod!.readKvSlice(sessionId, layer, kind, kvHead, t0, t1, queryPosition);
-      return { data: embindToArray(raw.data), error: raw.error };
+      let taken = false;
+      try {
+        taken = true;
+        const data = takeEmbindArray(raw.data);
+        return { data, error: raw.error };
+      } finally {
+        releaseEmbindUnlessTaken(taken, raw.data);
+      }
     },
     compareRun: () =>
       lastCompare
@@ -421,9 +468,15 @@ function kvReader(modelKey: string, sessionId: number, source?: import("../inspe
     if (!mod) return { error: "module not ready" };
     const raw = mod.readKvSlice(sessionId, layer, kind === "K" ? 0 : 1, kvHead, t0, t1, queryPosition);
     if (raw.error) return { error: raw.error };
-    const data = new Float32Array(embindToArray(raw.data));
-    putCachedKv(key, data);
-    return data;
+    let taken = false;
+    try {
+      taken = true;
+      const data = new Float32Array(takeEmbindArray(raw.data));
+      putCachedKv(key, data);
+      return data;
+    } finally {
+      releaseEmbindUnlessTaken(taken, raw.data);
+    }
   };
 }
 
@@ -433,7 +486,7 @@ function runInspectionSide(text: string, runId: number): InspectionSideResult | 
   const t0 = performance.now();
   const sessRaw = mod.openSession(text);
   if (sessRaw.error) return { error: `openSession: ${sessRaw.error}` };
-  const ids = normalizeIds(embindToArray(sessRaw.ids));
+  const ids = normalizeIds(takeEmbindArray(sessRaw.ids));
   if (ids.length < 1) return { error: "openSession: empty token sequence" };
   const position = ids.length - 1;
   if (cancelRunId === runId) return { error: "cancelled" };
@@ -447,18 +500,34 @@ function runInspectionSide(text: string, runId: number): InspectionSideResult | 
     };
   }
   if (capRaw.error) return { error: `capturePosition: ${capRaw.error}` };
-  if (cancelRunId === runId) return { error: "cancelled" };
-  const snapOrErr = snapshotFromCapture(
-    sessRaw.sessionId,
-    {
-      position: capRaw.position,
-      schemaVersion: capRaw.schemaVersion,
-      floatCount: capRaw.floatCount,
-      values: new Float32Array(embindToArray(capRaw.values)),
-      descriptors: descFromEmbind(capRaw.descriptors),
-    },
-    performance.now() - t0,
-  );
+  if (cancelRunId === runId) {
+    releaseEmbind(capRaw.values);
+    releaseEmbind(capRaw.descriptors);
+    return { error: "cancelled" };
+  }
+  let snapOrErr;
+  let valuesTaken = false;
+  let descTaken = false;
+  try {
+    valuesTaken = true;
+    const values = new Float32Array(takeEmbindArray(capRaw.values));
+    descTaken = true;
+    const descriptors = descFromEmbind(capRaw.descriptors);
+    snapOrErr = snapshotFromCapture(
+      sessRaw.sessionId,
+      {
+        position: capRaw.position,
+        schemaVersion: capRaw.schemaVersion,
+        floatCount: capRaw.floatCount,
+        values,
+        descriptors,
+      },
+      performance.now() - t0,
+    );
+  } finally {
+    releaseEmbindUnlessTaken(valuesTaken, capRaw.values);
+    releaseEmbindUnlessTaken(descTaken, capRaw.descriptors);
+  }
   if ("error" in snapOrErr) return { error: `capture: ${snapOrErr.error}` };
   const snap = snapOrErr;
   const nLayers = 5;
@@ -484,9 +553,9 @@ function runInspectionSide(text: string, runId: number): InspectionSideResult | 
     mod!.decodeToken(lastId, id),
   ));
   const inspectionMeta = {
-    schemaVersion: capRaw.schemaVersion,
-    descCount: descFromEmbind(capRaw.descriptors).length,
-    floatCount: capRaw.floatCount,
+    schemaVersion: snap.schemaVersion,
+    descCount: snap.descriptors.length,
+    floatCount: snap.floatCount,
   };
   putCachedPosition(snap);
   return { run, sessionId: sessRaw.sessionId, position, snapshot: snap, inspectionMeta };
@@ -534,12 +603,23 @@ async function runSensitivityJob(
   const prefix = normalizeIds(ids).slice(0, position + 1);
   const t0 = performance.now();
   let started = false;
+  const idVec = toVectorInt(prefix);
+  const blockVec = toVectorFloat(blocks);
+  let spareIdVec: EmbindVectorInt | null = null;
+  let sensHandle: unknown = null;
   try {
-    let start = mod.startSensitivityBlocks(toVectorInt(prefix), toVectorFloat(blocks));
-    if (start.error) start = mod.startSensitivity(toVectorInt(prefix));
-    if (start.error) return { error: start.error, timingMs: performance.now() - t0 };
+    let start = mod.startSensitivityBlocks(idVec, blockVec);
+    if (start.error) {
+      releaseEmbind((start as { sensitivity?: unknown }).sensitivity);
+      spareIdVec = toVectorInt(prefix);
+      start = mod.startSensitivity(spareIdVec);
+    }
+    if (start.error) {
+      releaseEmbind((start as { sensitivity?: unknown }).sensitivity);
+      return { error: start.error, timingMs: performance.now() - t0 };
+    }
     started = true;
-    const sensHandle = start.sensitivity;
+    sensHandle = start.sensitivity;
 
     let done = 0;
     let progressed = 0;
@@ -564,12 +644,33 @@ async function runSensitivityJob(
       self.postMessage(progress);
       await yieldToWorker();
     }
-    const live = embindToArray(mod.peekSensitivity());
-    const out = new Float32Array(live.length ? live : embindToArray(sensHandle));
-    putCachedSourceSensitivity(cacheKey, out);
-    putCachedSensitivity(sessionId, position, out);
-    return out;
+    const peekRaw = mod.peekSensitivity();
+    let peekTaken = false;
+    try {
+      peekTaken = true;
+      const live = takeEmbindArray(peekRaw);
+      let copied: number[];
+      if (live.length) {
+        copied = live;
+        releaseEmbind(sensHandle);
+        sensHandle = null;
+      } else {
+        const handle = sensHandle;
+        sensHandle = null;
+        copied = takeEmbindArray(handle as EmbindVec<number>);
+      }
+      const out = new Float32Array(copied);
+      putCachedSourceSensitivity(cacheKey, out);
+      putCachedSensitivity(sessionId, position, out);
+      return out;
+    } finally {
+      releaseEmbindUnlessTaken(peekTaken, peekRaw);
+    }
   } finally {
+    releaseEmbind(sensHandle);
+    releaseEmbind(idVec);
+    releaseEmbind(blockVec);
+    releaseEmbind(spareIdVec);
     if (started) mod.freeSensitivity();
   }
 }

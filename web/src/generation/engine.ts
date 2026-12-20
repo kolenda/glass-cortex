@@ -4,6 +4,12 @@ export type { GenCapture, GenEngine, GenTensorDesc } from "./engineTypes.ts";
 
 type EmbindVec<T> = { size: () => number; get: (i: number) => T; delete?: () => void };
 
+function releaseEmbind(value: unknown): void {
+  if (value && typeof (value as EmbindVec<unknown>).delete === "function") {
+    (value as EmbindVec<unknown>).delete!();
+  }
+}
+
 type WasmGenModule = {
   HEAPU8: Uint8Array;
   VectorInt: new () => { push_back: (n: number) => void; delete: () => void };
@@ -119,14 +125,19 @@ export function createWasmGenEngine(mod: WasmGenModule): WasmGenEngine {
         const raw = mod.openSessionIds(vec);
         if (raw.error) return { ok: false, error: raw.error };
         sessionId = raw.sessionId;
+        releaseEmbind(raw.ids);
         const view = mod.sessionView(sessionId);
-        if (view.error) {
-          mod.closeSession(sessionId);
-          sessionId = null;
-          return { ok: false, error: view.error };
+        try {
+          if (view.error) {
+            mod.closeSession(sessionId);
+            sessionId = null;
+            return { ok: false, error: view.error };
+          }
+          limit = view.kvCapacity;
+          return { ok: true };
+        } finally {
+          releaseEmbind(view.ids);
         }
-        limit = view.kvCapacity;
-        return { ok: true };
       } finally {
         vec.delete();
       }
@@ -134,14 +145,22 @@ export function createWasmGenEngine(mod: WasmGenModule): WasmGenEngine {
     nTokens() {
       if (sessionId == null) return 0;
       const view = mod.sessionView(sessionId);
-      if (view.error) throw new Error(view.error);
-      return view.nTokens;
+      try {
+        if (view.error) throw new Error(view.error);
+        return view.nTokens;
+      } finally {
+        releaseEmbind(view.ids);
+      }
     },
     tokenIds() {
       if (sessionId == null) return [];
       const view = mod.sessionView(sessionId);
-      if (view.error) throw new Error(view.error);
-      return copyNumbers(view.ids);
+      try {
+        if (view.error) throw new Error(view.error);
+        return copyNumbers(view.ids);
+      } finally {
+        releaseEmbind(view.ids);
+      }
     },
     kvHash() {
       const raw = mod.sessionKvHash(requireId());
@@ -155,8 +174,12 @@ export function createWasmGenEngine(mod: WasmGenModule): WasmGenEngine {
     },
     endLogits() {
       const raw = mod.sessionEndLogits(requireId());
-      if (raw.error) throw new Error(raw.error);
-      return copyFloats(raw.values);
+      try {
+        if (raw.error) throw new Error(raw.error);
+        return copyFloats(raw.values);
+      } finally {
+        releaseEmbind(raw.values);
+      }
     },
     propose(tokenId: number) {
       const raw = mod.sessionPropose(requireId(), tokenId | 0);
@@ -179,15 +202,20 @@ export function createWasmGenEngine(mod: WasmGenModule): WasmGenEngine {
     },
     capture(position: number): GenCapture {
       const raw = mod.capturePosition(requireId(), position | 0);
-      if (raw.error) throw new Error(raw.error);
-      const values = copyFloats(raw.values);
-      return {
-        position: raw.position,
-        schemaVersion: raw.schemaVersion,
-        floatCount: raw.floatCount,
-        values,
-        descriptors: copyDescriptors(raw.descriptors),
-      };
+      try {
+        if (raw.error) throw new Error(raw.error);
+        const values = copyFloats(raw.values);
+        return {
+          position: raw.position,
+          schemaVersion: raw.schemaVersion,
+          floatCount: raw.floatCount,
+          values,
+          descriptors: copyDescriptors(raw.descriptors),
+        };
+      } finally {
+        releaseEmbind(raw.values);
+        releaseEmbind(raw.descriptors);
+      }
     },
     close() {
       if (sessionId == null) return;
