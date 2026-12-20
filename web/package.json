@@ -26,6 +26,7 @@
     "test:gc43e": "node scripts/verify-gc43e.mjs",
     "test:gc43f": "node scripts/verify-gc43f.mjs",
     "test:gc43r1": "node scripts/r1/run.mjs",
+    "test:gc43r2": "node --experimental-strip-types --test src/inspection/inspectionCoordinator.test.mjs",
     "test:gc43g": "node scripts/verify-gc43g.mjs",
     "test:camera-yz": "node scripts/verify-camera-yz.mjs",
     "capture:gc4.2c": "node scripts/capture-gc42c.mjs",

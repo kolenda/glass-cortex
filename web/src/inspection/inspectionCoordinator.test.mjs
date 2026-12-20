@@ -285,6 +285,131 @@ test("coordinator publishes consistent frames under delay and reverse A/B", () =
   timeline.dispose();
 });
 
+test("coordinator publishes ready pairs behind Play cursor when replies are delayed", () => {
+  const clock = createClock();
+  const { timeline, coord, box } = boot(clock, { delay: 100, reverse: true });
+  timeline.dispatch({ type: "editDraft", patch: { promptA: "dog", promptB: "cat", sides: "AB", temperature: 0, topK: 0, topP: 1, seedHex: "1", maxNewTokens: 8 } });
+  coord.setMode("generate");
+  timeline.dispatch({ type: "generate" });
+  clock.advance(0);
+  box.flushDelay();
+  timeline.dispatch({ type: "play" });
+  for (let t = 0; t < 12; t++) {
+    clock.advance(50);
+    box.flushDelay();
+  }
+  const readyKs = coord
+    .publishedFrames()
+    .filter((frame) => frame.A.status === "ready" && frame.B.status === "ready")
+    .map((frame) => frame.lag.displayedK ?? frame.target.k);
+  assert.ok(readyKs.some((k) => k > 0), "ready snapshot data should advance during delayed Play");
+  const displayed = coord.store.getSnapshot().displayed;
+  assert.ok(displayed);
+  assert.ok((displayed.lag.displayedK ?? 0) > 0 || displayed.A.status === "held");
+  assertAllConsistent(coord);
+  assert.equal(coord.getStats().inconsistent, 0);
+  coord.dispose();
+  timeline.dispose();
+});
+
+test("run restart still issues resolveInspection for B when frame slot is briefly missing", () => {
+  const clock = createClock();
+  const listeners = new Set();
+  const posts = [];
+  let run = 1;
+  let publishFrame;
+  const source = (side, position) => ({
+    kind: "generate",
+    model: "stories260K",
+    schemaVersion: 2,
+    runId: run,
+    side,
+    branchId: side === "A" ? "bA" : "bB",
+    nodeId: `${side}${position}`,
+    p: position,
+  });
+  const slot = (side, position) => ({
+    address: { runId: run, side, branchId: side === "A" ? "bA" : "bB", nodeId: `${side}${position}` },
+    position,
+    status: "ready",
+  });
+  const timeline = {
+    getSnapshot: () => ({
+      runId: run,
+      k: 0,
+      playback: "paused",
+      activeConfig: { sides: "AB" },
+      sides: {
+        A: {
+          promptLength: 1,
+          status: "live",
+          chips: [{ position: 0, address: { runId: run, side: "A", branchId: "bA", nodeId: "A0" } }],
+        },
+        B: {
+          promptLength: 1,
+          status: "live",
+          chips: [{ position: 0, address: { runId: run, side: "B", branchId: "bB", nodeId: "B0" } }],
+        },
+      },
+    }),
+    subscribeFrame(fn) {
+      publishFrame = fn;
+      return () => {};
+    },
+  };
+  const transport = {
+    post(msg) {
+      posts.push(msg);
+    },
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    now: () => clock.now(),
+    schedule: (fn, ms) => clock.schedule(fn, ms),
+  };
+  function respond(msg) {
+    const snap = fakeSnap(
+      msg.source.side === "A" ? 50 : 51,
+      msg.source.p,
+      msg.source.side === "A" ? msg.source.p : msg.source.p + 100,
+    );
+    snap.position = msg.source.p;
+    for (const fn of listeners) {
+      fn({
+        type: "resolveInspection",
+        requestId: msg.requestId,
+        runId: msg.runId,
+        ok: true,
+        revision: msg.requestId,
+        source: msg.source,
+        snapshot: snap,
+        session: { sessionId: snap.sessionId, ids: [1], tokenLabels: ["t"], schemaVersion: 2, nLayers: 5, dim: 64, nHeads: 8, seqLen: 512 },
+      });
+    }
+  }
+  const coord = createInspectionCoordinator({ transport, timeline });
+  coord.setMode("generate");
+  publishFrame({ runId: 1, k: 0, cursorVersion: 1, A: slot("A", 0), B: slot("B", 0) });
+  for (const msg of [...posts]) respond(msg);
+  posts.length = 0;
+  run = 2;
+  publishFrame({ runId: 2, k: 0, cursorVersion: 1, A: slot("A", 0), B: null });
+  clock.advance(0);
+  const requestedSides = posts.filter((m) => m.type === "resolveInspection").map((m) => m.source.side).sort();
+  assert.deepEqual(requestedSides, ["A", "B"]);
+  for (const msg of posts) respond(msg);
+  clock.advance(0);
+  const displayed = coord.store.getSnapshot().displayed;
+  assert.ok(displayed);
+  assert.equal(displayed.A.status, "ready");
+  assert.equal(displayed.B.status, "ready");
+  assert.equal(displayed.A.source?.runId, 2);
+  assert.equal(displayed.B.source?.runId, 2);
+  assertAllConsistent(coord);
+  coord.dispose();
+});
+
 test("100 slider moves keep last manual choice and bounded queue", () => {
   const clock = createClock();
   const { timeline, coord, box } = boot(clock, { delay: 10 });

@@ -90,7 +90,13 @@ export async function browser(prod = false, headed = false) {
     };
   const pause = async () => {
     if (await label('Pause').count()) await label('Pause').click();
-    await p.waitForFunction(() => tl().playback === 'paused' && fr()?.target.k === tl().k && fr()?.A.snapshot);
+    await p.waitForFunction(() => {
+      if (tl().playback !== 'paused' || !fr()?.A.snapshot) return false;
+      const d = fr();
+      const run = tl().runId;
+      if (d.A.source?.runId === run && d.B.source?.runId === run && d.A.status === 'ready' && d.B.status === 'ready') return true;
+      return d.target.k === tl().k;
+    });
   };
   const seek = async k => {
     await p.locator('.gt-scrub-input').fill(String(k));

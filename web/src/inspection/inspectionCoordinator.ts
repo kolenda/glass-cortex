@@ -132,7 +132,21 @@ export function frameIsConsistent(frame: InspectionFrame): boolean {
     if (frame.detail.detailVersion !== frame.target.detailVersion) return false;
     if (!frame.detail.traceA && frame.A.status === "ready") return false;
   }
-  if (frame.lag.delayed && frame.lag.displayedK != null && frame.target.k != null && frame.lag.displayedK === frame.target.k) {
+  for (const side of ["A", "B"] as const) {
+    const expected = frame.target[side].source;
+    const slot = frame[side];
+    if (!expected) {
+      if (slot.snapshot) return false;
+      continue;
+    }
+    if (slot.source && sourceCacheKey(slot.source) !== sourceCacheKey(expected)) return false;
+  }
+  if (
+    frame.lag.delayed &&
+    frame.lag.displayedK != null &&
+    frame.lag.requestedK != null &&
+    frame.lag.displayedK === frame.lag.requestedK
+  ) {
     return false;
   }
   return true;
@@ -242,10 +256,53 @@ export function createInspectionCoordinator(options: {
     };
   }
 
+  function sideTargetFromSnapshotFallback(side: "A" | "B", k: number | null, sides: "A" | "AB"): TargetSide | null {
+    if (sides === "A" && side === "B") return null;
+    const snap = timeline?.getSnapshot();
+    const run = currentRunId();
+    if (!snap || run == null || snap.runId !== run) return null;
+    const view = snap.sides[side];
+    if (!view || view.status === "unavailable" || view.status === "missing") return null;
+    const cursorK = k ?? snap.k;
+    const position = view.promptLength - 1 + cursorK;
+    if (position < 0) return null;
+    const chip = view.chips.find((c) => c.position === position);
+    if (!chip?.address || chip.address.runId !== run) return null;
+    return {
+      source: generateSource(chip.address.runId, side, chip.address.branchId, chip.address.nodeId, position),
+      status: "ready",
+      reason: null,
+      pinned: false,
+      actualP: position,
+      endStep: null,
+    };
+  }
+
+  function reconcileTarget(target: Target): Target {
+    if (mode !== "generate" || target.sides !== "AB") return target;
+    const frame = lastTimelineFrame;
+    if (!frame) return target;
+    let { A, B } = target;
+    if (!A.source && A.status === "unavailable" && A.reason === "side missing after sync") {
+      const fix = sideTargetFromSnapshotFallback("A", frame.k, target.sides);
+      if (fix?.source) A = fix;
+    }
+    if (!B.source && B.status === "unavailable" && B.reason === "side missing after sync") {
+      const fix = sideTargetFromSnapshotFallback("B", frame.k, target.sides);
+      if (fix?.source) B = fix;
+    }
+    if (A === target.A && B === target.B) return target;
+    return { ...target, A, B };
+  }
+
   function sideTargetFromTimeline(frame: TimelineFrame, side: "A" | "B", sides: "A" | "AB"): TargetSide {
     if (sides === "A" && side === "B") return { ...EMPTY_SIDE_TARGET };
     const slot = frame[side];
-    if (!slot) return { ...EMPTY_SIDE_TARGET, status: "unavailable", reason: "side missing after sync" };
+    if (!slot) {
+      const fallback = sideTargetFromSnapshotFallback(side, frame.k, sides);
+      if (fallback) return fallback;
+      return { ...EMPTY_SIDE_TARGET, status: "unavailable", reason: "side missing after sync" };
+    }
     if (slot.status === "missing" || slot.position == null || !slot.address) {
       return {
         source: null,
@@ -296,6 +353,58 @@ export function createInspectionCoordinator(options: {
     stats.maxInflight = Math.max(stats.maxInflight, inflightSnapshots + inflightDetail);
   }
 
+  function syncInflightCounts(): void {
+    let snap = 0;
+    let det = 0;
+    for (const slot of router.pending.values()) {
+      if (slot.slot === "snapshot") snap += 1;
+      else if (slot.slot === "detail") det += 1;
+    }
+    inflightSnapshots = snap;
+    inflightDetail = det;
+  }
+
+  function cancelInflightDetail(): void {
+    const wantedIndex = detail?.outputIndex ?? null;
+    for (const [id, slot] of router.pending) {
+      if (slot.slot !== "detail") continue;
+      if (wantedIndex == null || slot.operation?.index !== wantedIndex) router.drop(id);
+    }
+  }
+
+  function commitHeldFrame(target: Target): void {
+    const playing = timeline?.getSnapshot().playback === "playing";
+    if (!playing && snapshotsReady(target) && neededSides(target).length > 0) return;
+    const held = holdFrame(target);
+    if (!held) return;
+    const last = frames.at(-1);
+    if (
+      last &&
+      last.target.k === target.k &&
+      last.lag.requestedK === target.k &&
+      last.lag.displayedK === held.lag.displayedK
+    ) {
+      displayed = { ...held, frameId: last.frameId };
+      pending = inflightSnapshots + inflightDetail > 0 || !!wanted || !!successor || !!detailWanted;
+      publishStore();
+      return;
+    }
+    const frame: InspectionFrame = { ...held, frameId: nextFrameId++ };
+    if (!frameIsConsistent(frame)) {
+      stats.inconsistent += 1;
+      displayed = frame;
+      pending = true;
+      publishStore();
+      return;
+    }
+    displayed = frame;
+    frames.push(frame);
+    stats.published += 1;
+    maybeFetchParents(frame);
+    pending = inflightSnapshots + inflightDetail > 0 || !!wanted || !!successor || !!detailWanted;
+    publishStore();
+  }
+
   function scheduleFlush(immediate: boolean): void {
     const scrubbing = timeline?.getSnapshot().playback === "scrubbing";
     const delay = immediate || !scrubbing ? 0 : Math.max(0, 33 - (transport.now() - lastScrubSend));
@@ -311,6 +420,43 @@ export function createInspectionCoordinator(options: {
     if (target.A.source && target.A.status === "ready") out.push(target.A);
     if (target.sides === "AB" && target.B.source && target.B.status === "ready") out.push(target.B);
     return out;
+  }
+
+  function snapshotInflightFor(key: string): boolean {
+    for (const pendingSlot of router.pending.values()) {
+      if (pendingSlot.slot === "snapshot" && pendingSlot.sourceKey === key) return true;
+    }
+    return false;
+  }
+
+  function ensureSnapshotFetches(base: Target | null): void {
+    if (!base || mode !== "generate" || disposed) return;
+    const target = reconcileTarget(base);
+    const gained =
+      (!base.A.source && target.A.source && target.A.status === "ready") ||
+      (base.sides === "AB" && !base.B.source && target.B.source && target.B.status === "ready");
+    if (!gained) return;
+    if (requested) {
+      requested = {
+        ...target,
+        inspectVersion: requested.inspectVersion,
+        detailVersion: requested.detailVersion,
+      };
+    }
+    let launched = 0;
+    for (const side of neededSides(target)) {
+      const key = readKey(side.source!);
+      if (reads.get(key)?.snapshot) continue;
+      if (snapshotInflightFor(key)) continue;
+      const before = inflightSnapshots;
+      postResolve(target, side);
+      if (inflightSnapshots > before) launched += 1;
+    }
+    if (launched > 0) {
+      pending = true;
+      noteQueue();
+      publishStore();
+    }
   }
 
   function readKey(source: SourceRef): string {
@@ -433,7 +579,7 @@ export function createInspectionCoordinator(options: {
     if (disposed) return;
     lastScrubSend = transport.now();
     if (inflightSnapshots === 0 && wanted) {
-      const target = wanted;
+      const target = reconcileTarget(wanted);
       wanted = successor;
       successor = null;
       requested = target;
@@ -458,6 +604,16 @@ export function createInspectionCoordinator(options: {
         if (target.sides === "AB" && target.B.source) postDetail(target, "B");
         if (inflightDetail === 0) maybePublish(target);
       }
+    }
+    const playing = timeline?.getSnapshot().playback === "playing";
+    if (
+      playing &&
+      requested &&
+      displayed &&
+      inflightSnapshots + inflightDetail > 0 &&
+      (requested.k ?? -1) > (displayed.lag.displayedK ?? displayed.target.k ?? -1)
+    ) {
+      commitHeldFrame(requested);
     }
     noteQueue();
     publishStore();
@@ -561,9 +717,21 @@ export function createInspectionCoordinator(options: {
         ? { ...EMPTY_SIDE_FRAME }
         : { ...displayed.B, status: displayed.B.status === "ready" ? "held" : displayed.B.status };
     const displayedK = displayed.lag.displayedK ?? displayed.target.k;
+    const heldTarget: Target = {
+      ...displayed.target,
+      k: target.k,
+      cursorVersion: target.cursorVersion,
+      inspectVersion: target.inspectVersion,
+      detailVersion: target.detailVersion,
+      detail: target.detail,
+      mode: target.mode,
+      sides: target.sides,
+      A: heldA.status === "held" ? displayed.target.A : target.A,
+      B: heldB.status === "held" ? displayed.target.B : target.B,
+    };
     return {
       frameId: displayed.frameId,
-      target: displayed.target,
+      target: heldTarget,
       A: heldA,
       B: heldB,
       deltaAvailable: displayed.deltaAvailable,
@@ -580,14 +748,10 @@ export function createInspectionCoordinator(options: {
   }
 
   function maybePublish(target: Target): void {
+    target = reconcileTarget(target);
     if (target.sourceEpoch !== epoch) return;
     if (!snapshotsReady(target) && neededSides(target).length > 0) {
-      const held = holdFrame(target);
-      if (held) {
-        displayed = held;
-        pending = true;
-        publishStore();
-      }
+      commitHeldFrame(target);
       return;
     }
     const A = sideFrameFromRead(target.A);
@@ -609,8 +773,10 @@ export function createInspectionCoordinator(options: {
     if (target.detail) {
       const pack = detailReads.get(detailPackKey(target));
       if (!packComplete(target, pack)) {
-        detailWanted = target;
-        scheduleFlush(true);
+        if (inflightDetail === 0) {
+          detailWanted = target;
+          scheduleFlush(true);
+        }
         const fallback = latestCompleteDetail(target);
         if (fallback && fallback !== target && detailPackKey(fallback) !== detailPackKey(target)) {
           maybePublish(fallback);
@@ -629,16 +795,14 @@ export function createInspectionCoordinator(options: {
           }
           return;
         }
-        const held = holdFrame(target);
-        if (held) {
-          displayed = held;
-        } else {
-          displayed = displayed
-            ? {
-                ...displayed,
-                detail: { status: "missing", reason: "detail pending", address: target.detail, detailVersion: target.detailVersion, traceA: null, traceB: null },
-              }
-            : displayed;
+        if (displayed) {
+          commitHeldFrame(target);
+          if (displayed && displayed.detail.status !== "missing") {
+            displayed = {
+              ...displayed,
+              detail: { status: "missing", reason: "detail pending", address: target.detail, detailVersion: target.detailVersion, traceA: null, traceB: null },
+            };
+          }
         }
         pending = true;
         publishStore();
@@ -704,7 +868,7 @@ export function createInspectionCoordinator(options: {
   }
 
   function enqueue(target: Target, immediate: boolean): void {
-    requested = target;
+    target = reconcileTarget(target);
     if (inflightSnapshots > 0) {
       if (wanted) stats.skipped += 1;
       wanted = target;
@@ -714,13 +878,13 @@ export function createInspectionCoordinator(options: {
         consecutiveSkips += 1;
         if (consecutiveSkips >= 2) sampling = true;
       }
-      const held = holdFrame(target);
-      if (held) displayed = held;
+      commitHeldFrame(target);
       pending = true;
       noteQueue();
       publishStore();
       return;
     }
+    requested = target;
     wanted = target;
     scheduleFlush(immediate);
   }
@@ -729,20 +893,24 @@ export function createInspectionCoordinator(options: {
   function onTimelineFrame(frame: TimelineFrame): void {
     if (mode !== "generate") return;
     const run = currentRunId();
-    if (run !== activeRun) {
+    const runChanged = run !== activeRun;
+    if (runChanged) {
       activeRun = run;
       epoch++;
+      cancelInflightDetail();
       resetReads();
       displayed = requested = null;
       error = null;
       pending = run != null;
       sampling = false;
+      consecutiveSkips = 0;
       publishStore();
     }
     if (run == null || (!frame.A?.address && !frame.B?.address)) return;
     const target = buildTarget(frame);
     const immediate = timeline?.getSnapshot().playback !== "scrubbing";
     enqueue(target, immediate || manualStrict);
+    if (runChanged) ensureSnapshotFetches(requested);
     manualStrict = false;
   }
 
@@ -757,7 +925,19 @@ export function createInspectionCoordinator(options: {
         runId: currentRunId(),
       });
       const slot = typeof message.requestId === "number" ? router.drop(message.requestId) : undefined;
-      if (!slot) { stats.rejected++; return; }
+      if (!slot) {
+        stats.rejected++;
+        if (type === "inspectOperation") inflightDetail = Math.max(0, inflightDetail - 1);
+        else if (type === "resolveInspection") inflightSnapshots = Math.max(0, inflightSnapshots - 1);
+        pending = inflightSnapshots + inflightDetail > 0 || !!wanted || !!successor || !!detailWanted;
+        if (wanted || detailWanted || successor) {
+          flushTimer?.();
+          flushTimer = null;
+          flush();
+        }
+        publishStore();
+        return;
+      }
       let invalid = decision.accept ? null : decision.reason;
       if (!invalid && slot.slot === "snapshot" && message.ok === true) {
         const snap = message.snapshot as PositionSnapshot;
@@ -770,8 +950,7 @@ export function createInspectionCoordinator(options: {
       }
       if (invalid) {
         stats.rejected++;
-        if (slot.slot === "snapshot") inflightSnapshots--;
-        else inflightDetail--;
+        syncInflightCounts();
         if (slot.epoch === epoch && slot.detailVersion === detailVersion) error = invalid;
         pending = inflightSnapshots + inflightDetail > 0;
         if (wanted || detailWanted) scheduleFlush(true);
@@ -800,8 +979,9 @@ export function createInspectionCoordinator(options: {
           });
           error = String(message.error ?? "resolve failed");
         }
+        ensureSnapshotFetches(requested);
         if (inflightSnapshots === 0 && requested) maybePublish(requested);
-        if (inflightSnapshots === 0 && wanted) scheduleFlush(true);
+        if (inflightSnapshots === 0 && (wanted || successor)) scheduleFlush(true);
       } else if (slot.slot === "detail") {
         inflightDetail = Math.max(0, inflightDetail - 1);
         const key = slot.detailPackKey ?? `${slot.detailVersion}`;
@@ -930,6 +1110,7 @@ export function createInspectionCoordinator(options: {
       if (same) return;
       detail = next;
       detailVersion += 1;
+      cancelInflightDetail();
       detailReads.clear();
       if (displayed) {
         displayed = {
@@ -944,8 +1125,9 @@ export function createInspectionCoordinator(options: {
           },
         };
       }
-      if (requested) {
-        const target = { ...requested, detail, detailVersion };
+      const base = requested ?? displayed?.target ?? null;
+      if (base) {
+        const target = { ...base, detail, detailVersion };
         requested = target;
         detailWanted = target;
         scheduleFlush(true);
