@@ -1,11 +1,13 @@
 import type { TimelineController } from "../generation/timelineController.ts";
 import type { TimelineFrame } from "../generation/timelineTypes.ts";
 import { snapshotFromGenCapture } from "./snapshotAdapter.ts";
+import { validateSnapshot } from "./validateSnapshot.ts";
 import { logitsFromSnapshot } from "./tensorResolver.ts";
 import { sourceCacheKey, type SourceRef } from "./sourceRef.ts";
 import { createInspectionRouter } from "./inspectionRouter.ts";
 import { createInspectionStore, type InspectionStore } from "./inspectionStore.ts";
 import {
+  detailIndex,
   EMPTY_SIDE_FRAME,
   EMPTY_SIDE_TARGET,
   type CoordinatorStats,
@@ -261,7 +263,7 @@ export function createInspectionCoordinator(options: {
       reason: pinned ? slot.status : null,
       pinned,
       actualP: slot.position,
-      endStep: pinned ? frame.k : null,
+      endStep: slot.endStep ?? (pinned ? slot.position - ((timeline?.getSnapshot().sides[side]?.promptLength ?? 1) - 1) : null),
     };
   }
 
@@ -324,8 +326,11 @@ export function createInspectionCoordinator(options: {
   function packComplete(target: Target, pack: { A?: OperationTrace; B?: OperationTrace; error?: string } | undefined): boolean {
     if (!pack) return false;
     if (pack.error) return true;
-    if (!pack.A) return false;
-    if (target.sides === "AB" && target.B.source && !pack.B) return false;
+    if (!target.detail) return false;
+    for (const side of ["A", "B"] as const) {
+      const source = target[side].source;
+      if (source && detailIndex(target.detail, source) != null && !pack[side]) return false;
+    }
     return true;
   }
 
@@ -388,6 +393,9 @@ export function createInspectionCoordinator(options: {
     const pendingPack = detailReads.get(packKey) ?? {};
     pendingPack.target = target;
     detailReads.set(packKey, pendingPack);
+    const index = detailIndex(target.detail, slot.source);
+    if (index == null) return;
+    const { layer, stage, operator = "stage", t, head } = target.detail;
     const requestId = nextRequest++;
     inflightDetail += 1;
     router.track({
@@ -400,6 +408,7 @@ export function createInspectionCoordinator(options: {
       detailVersion: target.detailVersion,
       side,
       sourceKey: readKey(slot.source),
+      operation: { layer, stage, index, operator, t },
       detailPackKey: detailPackKey(target),
       slot: "detail",
     });
@@ -413,7 +422,8 @@ export function createInspectionCoordinator(options: {
       source: slot.source,
       layer: target.detail.layer,
       stage: target.detail.stage,
-      outputIndex: target.detail.outputIndex,
+      operator, head, t,
+      outputIndex: index,
       side,
     });
     noteQueue();
@@ -460,11 +470,14 @@ export function createInspectionCoordinator(options: {
     if (source.kind === "compare") return { ...source, p: source.p - 1 };
     const chips = timeline?.getSnapshot().sides?.[source.side]?.chips ?? [];
     const parentChip = chips.find((chip) => chip.position === source.p - 1);
-    if (!parentChip) return null;
+    if (!parentChip || parentChip.address.runId !== source.runId || parentChip.address.branchId !== source.branchId) return null;
     return generateSource(source.runId, source.side, parentChip.address.branchId, parentChip.address.nodeId, source.p - 1);
   }
 
-  function parentFrameOf(side: SideFrame, playing: boolean): SideFrame {
+  function parentFrameOf(side: SideFrame, playing: boolean, target: Target): SideFrame {
+    const end = side.source && target[side.source.side].endStep;
+    if (end != null && target.k != null && target.k > end)
+      return { ...EMPTY_SIDE_FRAME, status: "missing", reason: "after end" };
     if (side.status === "absent") return { ...EMPTY_SIDE_FRAME };
     const parent = parentSourceOf(side.source);
     if (!parent) {
@@ -631,7 +644,10 @@ export function createInspectionCoordinator(options: {
         publishStore();
         return;
       }
-      if (pack?.error) {
+      if (!pack?.error && (!pack?.A || (target.B.source && !pack.B))) {
+        detailFrame = { ...detailFrame, status: "unavailable", reason: "N/A · outside prefix",
+          traceA: pack?.A ?? null, traceB: pack?.B ?? null };
+      } else if (pack?.error) {
         detailFrame = { ...detailFrame, status: "unavailable", reason: pack.error };
       } else {
         detailFrame = {
@@ -666,8 +682,8 @@ export function createInspectionCoordinator(options: {
         requestedK,
         label: lagLabel(displayedK, requestedK, sampling && requestedK !== displayedK),
       },
-      parentA: parentFrameOf(A, !!playing),
-      parentB: target.sides === "A" ? { ...EMPTY_SIDE_FRAME } : parentFrameOf(B, !!playing),
+      parentA: parentFrameOf(A, !!playing, target),
+      parentB: target.sides === "A" ? { ...EMPTY_SIDE_FRAME } : parentFrameOf(B, !!playing, target),
     };
     if (!frameIsConsistent(frame)) {
       stats.inconsistent += 1;
@@ -709,8 +725,21 @@ export function createInspectionCoordinator(options: {
     scheduleFlush(immediate);
   }
 
+  let activeRun: number | null = null;
   function onTimelineFrame(frame: TimelineFrame): void {
     if (mode !== "generate") return;
+    const run = currentRunId();
+    if (run !== activeRun) {
+      activeRun = run;
+      epoch++;
+      resetReads();
+      displayed = requested = null;
+      error = null;
+      pending = run != null;
+      sampling = false;
+      publishStore();
+    }
+    if (run == null || (!frame.A?.address && !frame.B?.address)) return;
     const target = buildTarget(frame);
     const immediate = timeline?.getSnapshot().playback !== "scrubbing";
     enqueue(target, immediate || manualStrict);
@@ -719,20 +748,36 @@ export function createInspectionCoordinator(options: {
 
   function onMessage(message: Record<string, unknown>): void {
     const type = String(message.type ?? "");
-    if (type === "resolveInspection" || type === "inspectOperation") {
+    if (type === "resolveInspection" || type === "inspectOperation" ||
+        (typeof message.requestId === "number" && router.pending.has(message.requestId))) {
       const decision = router.correlate(message, {
         epoch,
         inspectVersion,
         detailVersion,
         runId: currentRunId(),
       });
-      if (!decision.accept) {
-        stats.rejected += 1;
-        if (typeof message.requestId === "number") router.drop(message.requestId);
+      const slot = typeof message.requestId === "number" ? router.drop(message.requestId) : undefined;
+      if (!slot) { stats.rejected++; return; }
+      let invalid = decision.accept ? null : decision.reason;
+      if (!invalid && slot.slot === "snapshot" && message.ok === true) {
+        const snap = message.snapshot as PositionSnapshot;
+        const source = message.source as SourceRef;
+        const session = message.session as SessionInfo | undefined;
+        const validation = validateSnapshot(snap);
+        if (!validation.ok) invalid = validation.error;
+        else if (snap.position !== source.p || (source.kind === "compare" && snap.sessionId !== source.sessionId) ||
+          (session?.sessionId != null && session.sessionId !== snap.sessionId)) invalid = "snapshot identity mismatch";
+      }
+      if (invalid) {
+        stats.rejected++;
+        if (slot.slot === "snapshot") inflightSnapshots--;
+        else inflightDetail--;
+        if (slot.epoch === epoch && slot.detailVersion === detailVersion) error = invalid;
+        pending = inflightSnapshots + inflightDetail > 0;
+        if (wanted || detailWanted) scheduleFlush(true);
+        publishStore();
         return;
       }
-      const slot = decision.pending;
-      router.drop(slot.requestId);
       if (slot.slot === "snapshot") {
         inflightSnapshots = Math.max(0, inflightSnapshots - 1);
         if (message.ok === true && message.snapshot && slot.sourceKey) {
@@ -768,8 +813,7 @@ export function createInspectionCoordinator(options: {
           pack.error = String(message.error ?? "trace failed");
         }
         detailReads.set(key, pack);
-        const needB = requested?.sides === "AB";
-        if (inflightDetail === 0 && requested && pack.A && (!needB || pack.B || pack.error)) maybePublish(requested);
+        if (inflightDetail === 0 && requested && pack.target && packComplete(pack.target, pack)) maybePublish(requested);
         if (inflightDetail === 0 && detailWanted) scheduleFlush(true);
       }
       pending = inflightSnapshots + inflightDetail > 0;
@@ -880,7 +924,8 @@ export function createInspectionCoordinator(options: {
           !!next &&
           detail.layer === next.layer &&
           detail.stage === next.stage &&
-          detail.outputIndex === next.outputIndex &&
+          detail.operator === next.operator && detail.head === next.head && detail.t === next.t &&
+          detail.termIndex === next.termIndex && detail.outputIndex === next.outputIndex &&
           detail.lod === next.lod);
       if (same) return;
       detail = next;

@@ -1334,7 +1334,7 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
       await ensureEngine();
       const req = msg;
       if (req.source) {
-        const traced = inspectTraceForSource(inspectionHost(), req.source, req.layer, req.stage, req.outputIndex);
+        const traced = inspectTraceForSource(inspectionHost(), req.source, req.layer, req.stage, req.outputIndex, req.operator);
         if ("error" in traced) {
           self.postMessage({
             type: "inspectOperation",
@@ -1351,6 +1351,8 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
           requestId: req.requestId,
           runId: req.runId,
           revision: req.revision,
+          source: req.source,
+          operator: req.operator ?? "stage",
           ok: !traced.trace.error,
           error: traced.trace.error,
           trace: traced.trace,

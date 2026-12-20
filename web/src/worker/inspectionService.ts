@@ -11,6 +11,7 @@ import {
   putCachedTrace,
 } from "../inspection/cache.ts";
 import { softmaxTop5FromLogits } from "../inspection/distribution.ts";
+import { probTrace } from "../inspection/operationTraceOps.ts";
 import { traceOpId } from "../inspection/operationTrace.ts";
 import type { OperationTrace } from "../inspection/operationTrace.ts";
 import {
@@ -294,10 +295,11 @@ export function inspectTraceForSource(
   layer: number,
   stage: number,
   outputIndex: number,
+  operator: import("../inspection/inspectionTypes").DetailOperator = "stage",
 ): { trace: OperationTrace; cacheHit: boolean; session: SessionInfo; snapshot: PositionSnapshot } | { error: string } {
   const resolved = resolveInspection(host, source);
   if ("error" in resolved) return resolved;
-  const key = traceCacheKey(source, layer, stage, outputIndex);
+  const key = traceCacheKey(source, layer, stage, outputIndex) + ":" + operator;
   const cached = getCachedTrace<OperationTrace>(key);
   if (cached) {
     return { trace: cached, cacheHit: true, session: resolved.session, snapshot: resolved.snapshot };
@@ -312,7 +314,7 @@ export function inspectTraceForSource(
     readKv: (kvLayer: number, kind: "K" | "V", kvHead: number, t0: number, t1: number, _queryPosition: number) =>
       readKvForSource(host, source, live.sessionId, kvLayer, kind, kvHead, t0, t1),
   };
-  const trace = traceOpId(
+  const trace = operator === "probability" ? probTrace(loaded.snap, outputIndex) : traceOpId(
     loaded.snap,
     resolved.session,
     { modelKey: host.modelKey, sessionId: live.sessionId, side: source.side, p: source.p, queryPosition: source.p },

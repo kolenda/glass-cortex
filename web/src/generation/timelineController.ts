@@ -223,11 +223,11 @@ export function createTimelineController(
     const ended = side.termination != null || atCap(side);
     const status: SideView["status"] = side.unavailable
       ? "unavailable"
-      : side.stopped
+      : side.stopped && cursor >= generated
         ? "stopped"
         : missing
           ? "missing"
-          : ended
+          : ended && cursor >= generated
             ? "ended"
             : "live";
     const endNote = cursor > generated ? `koniec przy k=${generated}` : null;
@@ -267,10 +267,11 @@ export function createTimelineController(
     const ended = !!(side.termination || side.stopped || atCap(side));
     const node = side.nodes.find((item) => item.position === position);
     if (node) {
-      const status: FrameSide["status"] = side.stopped ? "stopped" : ended ? "ended" : "ready";
+      const status: FrameSide["status"] = k < generated || !ended ? "ready" : side.stopped ? "stopped" : "ended";
       return {
         address: { runId, side: name, branchId: side.branchId, nodeId: node.nodeId },
         position: node.position,
+        endStep: ended ? generated : undefined,
         status,
       };
     }
@@ -280,6 +281,7 @@ export function createTimelineController(
       return {
         address: { runId, side: name, branchId: side.branchId, nodeId: last.nodeId },
         position: last.position,
+        endStep: generated,
         status: side.stopped ? "stopped" : "ended",
       };
     }

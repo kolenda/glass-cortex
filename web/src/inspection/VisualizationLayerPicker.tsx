@@ -111,6 +111,7 @@ export function VisualizationLayerPicker({
           type="button"
           role="radio"
           aria-checked={overlay === "temporal"}
+          disabled={dataSide === "diff"}
           data-testid="overlay-temporal"
           className={overlay === "temporal" ? "active" : ""}
           title="Δt = v(p) − v(parent), not B−A"

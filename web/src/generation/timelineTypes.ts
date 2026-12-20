@@ -123,6 +123,7 @@ export type TimelineAction =
   | { type: "setRate"; tokensPerSecond: number };
 
 export type FrameSide = {
+  endStep?: number;
   address: NodeAddress | null;
   position: number | null;
   status: "ready" | "missing" | "ended" | "stopped";

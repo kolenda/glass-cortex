@@ -1,3 +1,7 @@
+import { parseSourceRef, sourceCacheKey } from "./sourceRef.ts";
+import type { DetailOperator } from "./inspectionTypes.ts";
+import type { OperationTrace } from "./operationTrace.ts";
+
 export type RoutedKind =
   | "resolveInspection"
   | "inspectOperation"
@@ -17,6 +21,7 @@ export type PendingRead = {
   detailVersion: number;
   side: "A" | "B" | null;
   sourceKey: string | null;
+  operation?: { layer: number; stage: number; index: number; operator: DetailOperator; t?: number };
   detailPackKey?: string | null;
   slot: "snapshot" | "detail" | "preview";
 };
@@ -50,17 +55,31 @@ export function createInspectionRouter() {
     if (typeof requestId !== "number") return { accept: false, reason: "missing requestId" };
     const slot = pending.get(requestId);
     if (!slot) return { accept: false, reason: "unknown requestId" };
-    if (typeof message.type === "string" && message.type !== slot.kind && !(slot.kind === "genPreview" && message.type === "genAck")) {
+    if (message.type !== slot.kind && !(slot.kind === "genPreview" && message.type === "genAck")) {
       if (!(slot.kind === "genPreview" && message.type === "genPreview")) {
         return { accept: false, reason: "type mismatch" };
       }
     }
     if (slot.epoch !== current.epoch) return { accept: false, reason: "stale epoch" };
-    if (slot.runId != null && typeof message.runId === "number" && message.runId !== slot.runId) {
+    if (slot.runId != null && (message.runId !== slot.runId || current.runId !== slot.runId)) {
       return { accept: false, reason: "stale run" };
     }
     if (slot.slot === "detail" && slot.detailVersion !== current.detailVersion) {
       return { accept: false, reason: "stale detail" };
+    }
+    if (message.ok === true && slot.sourceKey) {
+      const parsed = parseSourceRef(message.source);
+      if (!parsed.ok || sourceCacheKey(parsed.ref) !== slot.sourceKey || parsed.ref.side !== slot.side)
+        return { accept: false, reason: "source mismatch" };
+      const op = slot.operation;
+      if (op) {
+        const trace = message.trace as OperationTrace | undefined;
+        const ref = trace?.resultRef;
+        if (!ref || ref.layer !== op.layer || ref.stage !== op.stage || ref.index !== op.index ||
+            (op.t != null && ref.t !== op.t) || message.operator !== op.operator ||
+            message.revision !== requestId || !Number.isFinite(trace?.resultValue))
+          return { accept: false, reason: "operation mismatch" };
+      }
     }
     return { accept: true, pending: slot };
   }

@@ -390,6 +390,7 @@ export function logitTrace(snap: PositionSnapshot, logitId: number, services: Tr
     steps: [],
     terms,
     prefixes,
+    series: { x: x.slice(), w: Float32Array.from(wTile) },
     precision: withPrecision(captured, sum, { layer: -1, stage: 19, index: logitId }),
   };
 }

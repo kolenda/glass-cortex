@@ -46,21 +46,10 @@ assert.ok(tolOk(refSilu(0.5), refSilu(0.5)));
 }
 
 {
-  const desc = Array.from({ length: GC_INSPECTION_DESC_COUNT }, (_, i) => {
-    const layer = i < 90 ? Math.floor(i / 18) : -1;
-    const stage = i < 90 ? i % 18 : 18 + (i - 90);
-    const attention = stage === 7 || stage === 8;
-    return { stage, layer, head: -1, offsetFloats: i * 64, rows: 8, cols: attention ? 4 : 8, rank: 2 };
-  });
-  const snap = {
-    sessionId: 1,
-    position: 3,
-    schemaVersion: INSPECTION_SCHEMA_VERSION,
-    floatCount: GC_INSPECTION_DESC_COUNT * 64,
-    values: new Float32Array(GC_INSPECTION_DESC_COUNT * 64),
-    descriptors: desc,
-    timingMs: 0,
-  };
+  const { fakeSnap } = await import(src("src/inspection/snapshotFixture.mjs"));
+  const snap = fakeSnap(1, 3);
+  assert.equal(snap.descriptors.length, GC_INSPECTION_DESC_COUNT);
+  assert.equal(snap.schemaVersion, INSPECTION_SCHEMA_VERSION);
   assert.equal(validateSnapshot(snap).ok, true);
 }
 

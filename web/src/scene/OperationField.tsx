@@ -1,3 +1,4 @@
+import { probTrace } from "../inspection/operationTraceOps";
 import { Line, Text } from "@react-three/drei";
 import { FiberInstancedRenderer } from "./FiberInstancedRenderer";
 import { contributionRibbons } from "./contributionRibbons";
@@ -36,6 +37,8 @@ type Props = {
   clock?: LiveGpuClock;
   overlay?: "none" | "temporal";
   temporalAvailable?: boolean;
+  head?: number;
+  probability?: boolean;
   parentTrace?: OperationTrace | null;
   parentSnap?: import("../inspection/types").PositionSnapshot | null;
   layer?: number;
@@ -77,6 +80,8 @@ export function OperationField({
   clock = { playback: "paused", rate: 2, k: null },
   overlay = "none",
   temporalAvailable = false,
+  head,
+  probability = false,
   parentTrace = null,
   parentSnap = null,
   layer = 2,
@@ -128,7 +133,15 @@ export function OperationField({
 
   const parentSeries = useMemo(() => {
     if (parentTrace?.series?.x && parentTrace.terms) return parentTrace;
-    if (!parentSnap || !ws) return parentTrace;
+    if (!parentSnap) return parentTrace;
+    if (!ws) {
+      const t = activeTrace.resultRef.t;
+      const attention = outputStage === 7 || outputStage === 8;
+      if (attention && (t == null || t > parentSnap.position)) return null;
+      const index = attention ? (head ?? 0) * (parentSnap.position + 1) + t! : outputIndex;
+      const y = probability ? probTrace(parentSnap, index).resultValue : readScalar(parentSnap, layer, outputStage, index);
+      return y == null ? null : { captured: y, resultValue: y };
+    }
     const x = activationSlice(parentSnap, layer, inputStage);
     if (!x) return parentTrace;
     const termsP: number[] = [];
@@ -152,7 +165,7 @@ export function OperationField({
       resultValue: y ?? sum,
       captured: y ?? undefined,
     } as OperationTrace;
-  }, [parentTrace, parentSnap, ws, layer, inputStage, outputStage, outputIndex, activeTrace]);
+  }, [head, probability, parentTrace, parentSnap, ws, layer, inputStage, outputStage, outputIndex, activeTrace]);
 
   const displayTerms = useMemo(() => {
     const out = new Float32Array(n);

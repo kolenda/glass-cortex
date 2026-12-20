@@ -21,6 +21,7 @@ type Props = {
   encoding?: "structure" | "activations" | "weights";
   encodingNote?: string;
   onEncoding?: (value: "structure" | "activations" | "weights") => void;
+  dataSide?: "A" | "B" | "diff";
   sceneOverlay?: CompareOverlay;
   onSceneOverlay?: (value: CompareOverlay) => void;
 };
@@ -42,6 +43,7 @@ export function ExplorerGraph({
   encoding = "structure",
   encodingNote,
   onEncoding,
+  dataSide = "A",
   sceneOverlay = "none",
   onSceneOverlay,
 }: Props) {
@@ -68,6 +70,7 @@ export function ExplorerGraph({
         onDifferences={onDifferences}
         encoding={encoding}
         onEncoding={onEncoding}
+        dataSide={dataSide}
         sceneOverlay={sceneOverlay}
         onSceneOverlay={onSceneOverlay}
       />
@@ -107,6 +110,7 @@ function MotionBar({
   onDifferences,
   encoding = "structure",
   onEncoding,
+  dataSide = "A",
   sceneOverlay = "none",
   onSceneOverlay,
 }: {
@@ -120,6 +124,7 @@ function MotionBar({
   onDifferences?: () => void;
   encoding?: "structure" | "activations" | "weights";
   onEncoding?: (value: "structure" | "activations" | "weights") => void;
+  dataSide?: "A" | "B" | "diff";
   sceneOverlay?: CompareOverlay;
   onSceneOverlay?: (value: CompareOverlay) => void;
 }) {
@@ -159,7 +164,7 @@ function MotionBar({
           onEncoding={onEncoding}
           overlay={sceneOverlay}
           onOverlay={(v) => onSceneOverlay?.(v)}
-          dataSide="A"
+          dataSide={dataSide}
         />
       ) : null}
       {expandedBlock !== null ? (

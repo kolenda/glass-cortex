@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createTimelineController } from "../generation/timelineController.ts";
 import { createInspectionCoordinator, frameIsConsistent } from "./inspectionCoordinator.ts";
+import { fakeSnap } from "./snapshotFixture.mjs";
+import { acknowledgeDraw } from "./inspectionTypes.ts";
 import { sourceCacheKey } from "./sourceRef.ts";
 
 function createClock() {
@@ -34,17 +36,6 @@ function createClock() {
   };
 }
 
-function fakeSnap(sessionId, p, marker) {
-  const descriptors = Array.from({ length: 92 }, (_, i) => {
-    const layer = i < 90 ? Math.floor(i / 18) : -1;
-    const stage = i < 90 ? i % 18 : 18 + (i - 90);
-    const attention = stage === 7 || stage === 8;
-    return { stage, layer, head: -1, offsetFloats: i * 64, rows: 8, cols: attention ? p + 1 : 8, rank: 2 };
-  });
-  const values = new Float32Array(92 * 64);
-  values[0] = marker;
-  return { sessionId, position: p, schemaVersion: 2, floatCount: values.length, values, descriptors, timingMs: 0 };
-}
 
 function harness(clock, options = {}) {
   const delay = options.delay ?? 0;
@@ -188,7 +179,10 @@ function harness(clock, options = {}) {
           runId: msg.runId,
           revision: msg.revision,
           ok: true,
+          source: msg.source,
+          operator: msg.operator,
           trace: {
+            resultRef: { layer: msg.layer, stage: msg.stage, index: msg.outputIndex },
             resultValue: msg.position ?? msg.outputIndex,
             captured: msg.position ?? msg.outputIndex,
             terms: [msg.position ?? 0],
@@ -467,4 +461,12 @@ test("seeded random event sequences keep published frames consistent", () => {
   assert.equal(coord.getStats().inconsistent, 0);
   coord.dispose();
   timeline.dispose();
+});
+
+test("draw acknowledgement cannot present an obsolete pair", () => {
+  const ready = { frameId: 7 }, presented = { frameId: 5 };
+  const state = { requested: { k: 9 }, ready, presented };
+  assert.equal(acknowledgeDraw(state, 6), state);
+  assert.equal(acknowledgeDraw(state, 7).presented, ready);
+  assert.equal(state.presented, presented);
 });

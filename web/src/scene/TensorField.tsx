@@ -4,7 +4,7 @@ import { matrixLinkCount, type MatrixLinkMode } from "./matrixLinks";
 import { useFrame, useThree } from "@react-three/fiber";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ThreeEvent } from "@react-three/fiber";
-import { Color, DoubleSide, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
+import { BackSide, Color, DoubleSide, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
 import { tilesAtBlockSize, tilesForViewport, type TensorTile } from "../inspection/tensorTiles";
 import { detailCenterY, matrixExtent, MATRIX_GAP } from "./detailLayout";
 import { detailViewProbe } from "./detailProbe";
@@ -126,6 +126,8 @@ export function TensorField({
   const meshRef = useRef<InstancedMesh>(null);
   const inRef = useRef<InstancedMesh>(null);
   const outRef = useRef<InstancedMesh>(null);
+  const outlineX = useRef<InstancedMesh>(null);
+  const outlineY = useRef<InstancedMesh>(null);
   const glowInRef = useRef<InstancedMesh>(null);
   const glowOutRef = useRef<InstancedMesh>(null);
   const { camera, size, gl } = useThree();
@@ -149,11 +151,6 @@ export function TensorField({
 
   const display = useMemo(() => {
     if (matrixSource === "weight") return values;
-    if (overlay === "temporal") {
-      const d = new Float32Array(values.length);
-      d.fill(Number.NaN);
-      return d;
-    }
     if (mode === "diff" && valuesB && valuesB.length === values.length) {
       const d = new Float32Array(values.length);
       for (let i = 0; i < d.length; i++) d[i] = valuesB[i] - values[i];
@@ -183,14 +180,7 @@ export function TensorField({
     const n = matrixSource === "weight" ? cols : liveCols;
     const out = new Float32Array(n);
     for (let i = 0; i < n; i++) {
-      if (overlay === "temporal") {
-        const cur = mixSide(inputValues, inputB, mode === "B" ? "B" : "A", i);
-        const prev = parentInput && i < parentInput.length ? parentInput[i] : null;
-        out[i] = temporalAvailable && cur != null && prev != null ? cur - prev : Number.NaN;
-      } else {
-        const v = mixSide(inputValues, inputB, mode, i);
-        out[i] = v == null ? Number.NaN : v;
-      }
+      out[i] = mixSide(inputValues, inputB, mode, i) ?? Number.NaN;
     }
     return out;
   }, [inputValues, inputB, parentInput, mode, overlay, temporalAvailable, cols, liveCols, matrixSource]);
@@ -199,14 +189,7 @@ export function TensorField({
     const n = rows;
     const out = new Float32Array(n);
     for (let i = 0; i < n; i++) {
-      if (overlay === "temporal") {
-        const cur = mixSide(outputValues, outputB, mode === "B" ? "B" : "A", i);
-        const prev = parentOutput && i < parentOutput.length ? parentOutput[i] : null;
-        out[i] = temporalAvailable && cur != null && prev != null ? cur - prev : Number.NaN;
-      } else {
-        const v = mixSide(outputValues, outputB, mode, i);
-        out[i] = v == null ? Number.NaN : v;
-      }
+      out[i] = mixSide(outputValues, outputB, mode, i) ?? Number.NaN;
     }
     return out;
   }, [outputValues, outputB, parentOutput, mode, overlay, temporalAvailable, rows]);
@@ -454,6 +437,9 @@ export function TensorField({
     const n = Math.min(data.length, along === "z" ? cols : rows);
     mesh.count = n;
     if (glow) glow.count = n;
+    const outline = along === "z" ? outlineX.current : outlineY.current;
+    const parent = along === "z" ? parentInput : parentOutput;
+    if (outline) outline.count = 0;
     const step = along === "z" ? extent.width / gridCols : extent.height / rows;
     const rewrite = layoutRef.current === layoutKey;
     for (let i = 0; i < n; i++) {
@@ -468,6 +454,12 @@ export function TensorField({
         _s.set(hot ? 0.16 : 0.07, sy, sz);
         _mat.compose(_p, _q, _s);
         mesh.setMatrixAt(i, _mat);
+        if (outline && parent && !masked && Number.isFinite(data[i] - parent[i])) {
+          const delta = data[i] - parent[i];
+          _s.multiplyScalar(1.22);
+          outline.setMatrixAt(outline.count, _mat.compose(_p, _q, _s));
+          outline.setColorAt(outline.count++, _c.set(delta < 0 ? "#fbbf24" : "#2dd4bf"));
+        }
         if (glow) {
           _s.set(hot ? 0.22 : 0.12, sy * 1.4, sz * 1.4);
           _mat.compose(_p, _q, _s);
@@ -490,6 +482,10 @@ export function TensorField({
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     if (glow?.instanceColor) glow.instanceColor.needsUpdate = true;
     mesh.userData.gcFrameId = frameId;
+    if (outline) {
+      outline.instanceMatrix.needsUpdate = true;
+      if (outline.instanceColor) outline.instanceColor.needsUpdate = true;
+    }
     mesh.userData.gcStrip = Float32Array.from(data);
   }
 
@@ -572,6 +568,12 @@ export function TensorField({
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
+      {overlay === "temporal" && temporalAvailable && [outlineX, outlineY].map((ref, i) => (
+        <instancedMesh key={i} ref={ref} args={[undefined, undefined, 512]} raycast={() => {}} frustumCulled={false} renderOrder={7}>
+          <boxGeometry args={[1, 1, 1]} />
+          <meshBasicMaterial side={BackSide} toneMapped={false} fog={false} />
+        </instancedMesh>
+      ))}
       <instancedMesh ref={glowInRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={5}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} transparent opacity={0.35} />

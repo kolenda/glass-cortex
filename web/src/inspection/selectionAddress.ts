@@ -18,6 +18,7 @@ export const LINEAR_INPUT_STAGE: Record<number, number> = {
   13: 12,
   14: 12,
   16: 15,
+  19: 18,
 };
 
 export type WeightFacts = {

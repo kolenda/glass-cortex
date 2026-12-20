@@ -13,33 +13,8 @@ import {
 import { parseSourceRef, sourceCacheKey, kvRangeError, weightCacheKey } from "./sourceRef.ts";
 import { snapshotFromCapture } from "./snapshotAdapter.ts";
 import { validateSnapshot } from "./validateSnapshot.ts";
-import { GC_INSPECTION_DESC_COUNT, INSPECTION_SCHEMA_VERSION } from "./stages.ts";
 
-function fakeSnap(sessionId, position) {
-  const descriptors = Array.from({ length: GC_INSPECTION_DESC_COUNT }, (_, i) => {
-    const layer = i < 90 ? Math.floor(i / 18) : -1;
-    const stage = i < 90 ? i % 18 : 18 + (i - 90);
-    const attention = stage === 7 || stage === 8;
-    return {
-      stage,
-      layer,
-      head: -1,
-      offsetFloats: i * 64,
-      rows: 8,
-      cols: attention ? position + 1 : 8,
-      rank: 2,
-    };
-  });
-  return {
-    sessionId,
-    position,
-    schemaVersion: INSPECTION_SCHEMA_VERSION,
-    floatCount: GC_INSPECTION_DESC_COUNT * 64,
-    values: new Float32Array(GC_INSPECTION_DESC_COUNT * 64),
-    descriptors,
-    timingMs: 0,
-  };
-}
+import { fakeSnap } from "./snapshotFixture.mjs";
 
 test("Compare and Generate SourceRef stay disjoint even with equal runId", () => {
   const compare = parseSourceRef({

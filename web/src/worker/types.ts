@@ -292,6 +292,9 @@ export type InspectTensorRequest = {
 };
 
 export type InspectOperationRequest = {
+  head?: number;
+  t?: number;
+  operator?: import("../inspection/inspectionTypes").DetailOperator;
   type: "inspectOperation";
   requestId: number;
   runId: number;
@@ -370,6 +373,8 @@ export type InspectTensorResponse = {
 };
 
 export type InspectOperationResponse = {
+  operator?: import("../inspection/inspectionTypes").DetailOperator;
+  source?: SourceRef;
   type: "inspectOperation";
   requestId: number;
   runId: number;

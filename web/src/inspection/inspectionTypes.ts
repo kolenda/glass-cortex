@@ -6,12 +6,26 @@ export type InspectionMode = "compare" | "generate";
 export type InspectionSideName = "A" | "B";
 export type SlotStatus = "ready" | "held" | "missing" | "absent" | "unavailable";
 
+export type DetailOperator = "stage" | "finalRms" | "projection" | "logit" | "probability";
+
 export type DetailAddress = {
+  operator?: DetailOperator;
+  head?: number;
+  t?: number;
+  termIndex?: number;
   layer: number;
   stage: number;
   outputIndex: number;
   lod: 0 | 1 | 2 | 3 | 4;
 };
+
+// Flatten only at the boundary of the specific side (or its parent).
+export function detailIndex(detail: DetailAddress, source: SourceRef): number | null {
+  if (detail.stage !== 7 && detail.stage !== 8) return detail.outputIndex;
+  const { head, t } = detail;
+  if (head == null || t == null || !Number.isInteger(head) || !Number.isInteger(t) || head < 0 || head >= 8 || t < 0 || t > source.p) return null;
+  return head * (source.p + 1) + t;
+}
 
 export type TargetSide = {
   source: SourceRef | null;
@@ -76,6 +90,17 @@ export type InspectionFrame = {
   parentA?: SideFrame;
   parentB?: SideFrame;
 };
+
+// Renderer acknowledges the exact ready frame after draw (integration in R4).
+export type Presentation = {
+  requested: Target | null;
+  ready: InspectionFrame | null;
+  presented: InspectionFrame | null;
+};
+
+export function acknowledgeDraw(state: Presentation, frameId: number): Presentation {
+  return state.ready?.frameId === frameId ? { ...state, presented: state.ready } : state;
+}
 
 export type InspectionStoreState = {
   requested: Target | null;

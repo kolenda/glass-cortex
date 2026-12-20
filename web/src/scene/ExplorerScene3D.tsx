@@ -512,7 +512,7 @@ export function ExplorerScene3D({
     const { layer, stage } = detail.tensor;
     const cols = matrixWeightShape?.cols ?? detail.cols ?? 64;
     const rows = matrixWeightShape?.rows ?? detail.rows ?? 64;
-    const inStage = ({ 2: 1, 3: 1, 4: 1, 10: 9, 13: 12, 14: 12, 16: 15 } as Record<number, number>)[stage];
+    const inStage = ({ 2: 1, 3: 1, 4: 1, 10: 9, 13: 12, 14: 12, 16: 15, 19: 18 } as Record<number, number>)[stage];
     const take = (snap: typeof snapA, st: number, n: number) => {
       if (!snap || st === undefined) return null;
       const raw = activationSlice(snap, layer, st);
@@ -840,9 +840,11 @@ export function ExplorerScene3D({
           clock={clock}
           overlay={overlay}
           temporalAvailable={!!(dataSide === "B" ? parentSnapB : parentSnapA)}
+          head={detail.tensor?.head}
+          probability={["output/softmax", "output/prediction"].includes(detail.ownerId)}
           parentSnap={dataSide === "B" ? parentSnapB : parentSnapA}
           layer={detail.tensor?.layer ?? 2}
-          inputStage={({ 2: 1, 3: 1, 4: 1, 10: 9, 13: 12, 14: 12, 16: 15 } as Record<number, number>)[detail.tensor?.stage ?? 10] ?? 9}
+          inputStage={({ 2: 1, 3: 1, 4: 1, 10: 9, 13: 12, 14: 12, 16: 15, 19: 18 } as Record<number, number>)[detail.tensor?.stage ?? 10] ?? 9}
           outputStage={detail.tensor?.stage ?? 10}
           outputIndex={detail.outputIndex ?? 0}
         />}</group>

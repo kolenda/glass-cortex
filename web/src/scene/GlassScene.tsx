@@ -78,6 +78,7 @@ type ExplorerOverlay = {
 };
 
 type Props = {
+  sourceCurrent?: () => boolean;
   sideA: RunResult | null;
   sideB: RunResult | null;
   dataSide: DataSide;
@@ -148,6 +149,13 @@ function Environment() {
 const ortho = diagnosticView(window.location.search);
 
 function SceneContent(props: Props) {
+  // The R3F root may commit later than the DOM. Retire the old run before
+  // its next draw, even while the replacement scene is still being built.
+  const dataGroup = useRef<import("three").Group>(null);
+  useFrame(() => {
+    if (dataGroup.current) dataGroup.current.visible = props.sourceCurrent?.() ?? true;
+  });
+
   const layoutRev = useSyncExternalStore(
     (fn) => renderSettingsStore.subscribe(fn),
     () => renderSettingsStore.layoutRevision,
@@ -206,9 +214,9 @@ function SceneContent(props: Props) {
       <NavigationCameraRecorder />
       <Environment />
       {!ortho && <GlassFloor />}
+      <group ref={dataGroup}>
       {props.explorer ? (
         <>
-
           <ExplorerScene3D
             lod={props.explorer.lod}
             expandedLayer={props.explorer.expandedLayer}
@@ -276,6 +284,7 @@ function SceneContent(props: Props) {
           ) : null}
         </>
       )}
+      </group>
       {props.explorer && props.onSemantic && !ortho ? (
         <>
           <NavigationRig

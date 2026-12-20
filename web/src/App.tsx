@@ -52,7 +52,7 @@ import { globalStages, operationAddress, tensorPath, weightFor } from "./scene/n
 import { traceAddress } from "./scene/navigationModel";
 import { activationSlice } from "./inspection/tensorResolver";
 import { softmaxDistribution as navDistribution } from "./inspection/distribution";
-import { probTrace } from "./inspection/operationTraceOps";
+
 import { installLiveGpuWindowApi } from "./scene/liveGpu";
 const model = buildModelGraph();
 const DEFAULT_A = "Once upon a time there was a little dog.";
@@ -252,16 +252,10 @@ export function App() {
         const frame = displayedRef.current;
         const keyA = frame?.A.source ? `${sourceCacheKey(frame.A.source)}:fd:h=0.002:central-v1` : null;
         const keyB = frame?.B.source ? `${sourceCacheKey(frame.B.source)}:fd:h=0.002:central-v1` : null;
-        if (generateLiveRef.current) {
-          if (msg.sourceKeyA && keyA && msg.sourceKeyA !== keyA) {
-            setProgress(null);
-            return;
-          }
-          if (msg.sourceKeyB && keyB && msg.sourceKeyB !== keyB) {
-            setProgress(null);
-            return;
-          }
-        }
+        const request = fdRequest.current;
+        if (!request || request.run !== msg.runId || request.a !== keyA || request.b !== keyB ||
+            msg.sourceKeyA !== keyA || (msg.sourceKeyB ?? null) !== keyB) return;
+        fdRequest.current = null;
         liveSensRef.current = {
           keyA: keyA ?? msg.sourceKeyA ?? null,
           keyB: keyB ?? msg.sourceKeyB ?? null,
@@ -271,8 +265,8 @@ export function App() {
           B: msg.sensitivityB ?? null,
         };
         setLiveSensTick((n) => n + 1);
-        setResult((prev) => {
-          if (!prev?.ok || !prev.a) return prev;
+        if (!generateLiveRef.current && frame?.A.source?.kind === "compare") setResult((prev) => {
+          if (!prev?.ok || !prev.a || prev.runId !== msg.runId) return prev;
           const next = {
             ...prev,
             a: msg.sensitivityA ? { ...prev.a, sensitivity: msg.sensitivityA } : prev.a,
@@ -399,7 +393,8 @@ export function App() {
   const [encoding, setEncoding] = useState<"structure" | "activations" | "weights">("structure");
   const encodingTouched = useRef(false);
   const [encodingNote, setEncodingNote] = useState("");
-  const [sceneOverlay, setSceneOverlay] = useState<"none" | "temporal">("none");
+  const [selectedOverlay, setSceneOverlay] = useState<"none" | "temporal">("none");
+  const sceneOverlay = dataSide === "diff" ? "none" : selectedOverlay;
   useEffect(() => {
     inspectionCoord?.setTemporalWanted(sceneOverlay === "temporal");
   }, [inspectionCoord, sceneOverlay]);
@@ -444,6 +439,7 @@ export function App() {
   const [diffStatus, setDiffStatus] = useState("Open Differences to rank the current positions.");
   const diffPairKey = useRef<string | null>(null);
   const analysisRunIdRef = useRef(0);
+  const fdRequest = useRef<{ run: number; a: string; b: string | null } | null>(null);
   const liveSensRef = useRef<{
     keyA: string | null;
     keyB: string | null;
@@ -493,13 +489,11 @@ export function App() {
   },[matrixPickedFlat,explorerDetail,dataSide,snapAView,snapBView,inspectPosA,inspectPosB]);
   const operationTrace = useMemo(()=>{
     if(explorerDetail?.mode!=="operation") return null;
-    if(["output/softmax","output/prediction"].includes(explorerDetail.ownerId) && activeSnap)
-      return probTrace(activeSnap,explorerDetail.outputIndex??0);
-    if (displayed?.detail.status === "ready") {
-      return dataSide === "B" ? displayed.detail.traceB : displayed.detail.traceA;
-    }
-    return displayed?.detail.status === "held" ? (dataSide === "B" ? displayed.detail.traceB : displayed.detail.traceA) : null;
-  },[explorerDetail,activeSnap,displayed,dataSide]);
+    const detail = displayed?.detail;
+    if (!detail || detail.status === "missing") return null;
+    if (dataSide === "diff" && !detail.traceB) return null;
+    return dataSide === "B" ? detail.traceB : detail.traceA;
+  },[explorerDetail,displayed,dataSide]);
   const operationTraceB = displayed?.detail.traceB ?? null;
   const operationLoading = inspectionState.pending && explorerDetail?.mode === "operation" && displayed?.detail.status !== "ready";
   const operationError = displayed?.detail.status === "unavailable" ? displayed.detail.reason : inspectionState.error;
@@ -584,7 +578,11 @@ export function App() {
     const matrix=tensorPath(owner.id,owner.layer??-1,st,visiblePosition);
     remember();
     setViewMode("explorer");setDiffOpen(false);setExplorerNodeId(owner.id);
-    setExplorerDetail({...matrix,mode:"operation",outputIndex,termIndex:inputIndex,
+    const attention = st === 7 || st === 8;
+    const t = outputIndex % (activePosition + 1);
+    setExplorerDetail({...matrix,mode:"operation",
+      tensor: attention ? { ...matrix.tensor!, head: Math.floor(outputIndex / (activePosition + 1)), t } : matrix.tensor,
+      outputIndex: attention ? t : outputIndex, termIndex:inputIndex,
       rows:matrix.matrixSource==="weight"?matrix.cols:st===9?activePosition+1:st===8?activePosition+1:st===7?8:64,cols:1});
     setTraceTermIndex(inputIndex);
   }
@@ -651,16 +649,20 @@ export function App() {
       coordinatorRef.current?.setDetail(null);
       return;
     }
-    if(["output/softmax","output/prediction"].includes(op.ownerId))return;
+
     const {stage,layer}=op.tensor;
     const addr = traceAddress(op.ownerId,layer,stage,op.outputIndex);
     coordinatorRef.current?.setDetail({
+      operator: stage === 18 ? "finalRms" : stage !== 19 ? "stage" :
+        op.ownerId === "output/projection" ? "projection" :
+        ["output/softmax", "output/prediction"].includes(op.ownerId) ? "probability" : "logit",
+      head: op.tensor.head, t: op.tensor.t, termIndex: op.termIndex,
       layer: addr.layer,
       stage: addr.stage,
       outputIndex: addr.outputIndex,
       lod: 4,
     });
-  },[op?.ownerId,op?.outputIndex,op?.tensor?.layer,op?.tensor?.stage]);
+  },[op?.ownerId,op?.outputIndex,op?.tensor?.layer,op?.tensor?.stage,op?.tensor?.head,op?.tensor?.t,op?.termIndex]);
   useEffect(() => {
     if (shellMode !== "compare") return;
     coordinatorRef.current?.setComparePositions(positionA, positionB);
@@ -917,7 +919,7 @@ export function App() {
     const live = liveSensRef.current;
     const attach = (side: typeof liveScene.sideA, key: string | null, data: Float32Array | null, compareSens?: Float32Array) => {
       if (!side) return null;
-      if (data && ((key && (live.keyA === key || live.keyB === key)) || (!key && (data === live.A || data === live.B)))) {
+      if (data && key && live.keyA === keyA && live.keyB === keyB) {
         return { ...side, sensitivity: data };
       }
       if (!generateLive && compareSens && result?.sensitivityReady) return { ...side, sensitivity: compareSens };
@@ -1022,6 +1024,7 @@ export function App() {
 
   const cancelAnalyses = useCallback(() => {
     workerRef.current?.postMessage({ type: "cancelAnalysis", requestId: diffReq.current });
+    fdRequest.current = null;
     diffReq.current = ++reqId.current;
     liveSensRef.current = { keyA: null, keyB: null, pA: null, pB: null, A: null, B: null };
     setLiveSensTick((n) => n + 1);
@@ -1100,17 +1103,13 @@ export function App() {
     setSelection(nav.residual);
     if(nav.head!=null){setExplorerHead(nav.head);setAttHead(nav.head);setAttLayer(t.layer);}
     if(nav.operation){
-      const stage=t.layer<0?19:t.stage;
+      const stage=t.stage;
       const tensor=tensorPath(nav.ownerId,t.layer,stage,activePosition);
-      setExplorerDetail({...tensor,mode:"operation",outputIndex:nav.operation.outputIndex,termIndex:nav.operation.termIndex,rows:tensor.matrixSource==="weight"?tensor.cols:stage===7||stage===8?activePosition+1:tensor.rows,cols:1});
+      setExplorerDetail({...tensor,mode:"operation",
+        tensor: {...tensor.tensor!, head: t.head, t: t.t},
+        outputIndex: t.t ?? nav.operation.outputIndex,termIndex:nav.operation.termIndex,rows:tensor.matrixSource==="weight"?tensor.cols:stage===7||stage===8?activePosition+1:tensor.rows,cols:1});
       setTraceTermIndex(nav.operation.termIndex);
       if(nav.operation.termIndex!=null && tensor.cols) setMatrixPickedFlat(nav.operation.outputIndex*tensor.cols+nav.operation.termIndex);
-      coordinatorRef.current?.setDetail({
-        layer: t.layer,
-        stage,
-        outputIndex: nav.operation.outputIndex,
-        lod: 4,
-      });
     }
     setExplorerFitToken(x=>x+1);
   }
@@ -1132,12 +1131,8 @@ export function App() {
     const live = liveSensRef.current;
     const keyA = displayed?.A.source ? `${sourceCacheKey(displayed.A.source)}:fd:h=0.002:central-v1` : null;
     const keyB = displayed?.B.source ? `${sourceCacheKey(displayed.B.source)}:fd:h=0.002:central-v1` : null;
-    const pA = displayed?.A.snapshot?.position ?? displayed?.A.source?.p ?? null;
-    const pB = displayed?.B.snapshot?.position ?? displayed?.B.source?.p ?? null;
-    if (live.A && live.keyA && keyA && live.keyA !== keyA && live.pA === pA) {
-      liveSensRef.current = { ...live, keyA, keyB: keyB ?? live.keyB };
-      setLiveSensTick((n) => n + 1);
-    } else if ((live.keyA && keyA && live.keyA !== keyA) || (live.keyB && keyB && live.keyB !== keyB) || (live.pA != null && pA != null && live.pA !== pA) || (live.pB != null && pB != null && live.pB !== pB)) {
+    if (fdRequest.current && (fdRequest.current.a !== keyA || fdRequest.current.b !== keyB)) fdRequest.current = null;
+    if ((live.A || live.B) && (live.keyA !== keyA || live.keyB !== keyB)) {
       liveSensRef.current = { keyA: null, keyB: null, pA: null, pB: null, A: null, B: null };
       setLiveSensTick((n) => n + 1);
       workerRef.current?.postMessage({ type: "cancelAnalysis", requestId: diffReq.current });
@@ -1388,6 +1383,7 @@ export function App() {
                   setEncoding(next);
                   setEncodingNote("");
                 }}
+                dataSide={dataSide}
                 sceneOverlay={sceneOverlay}
                 onSceneOverlay={setSceneOverlay}
               />
@@ -1419,6 +1415,9 @@ export function App() {
                 </div>
               ) : null}
               <GlassScene
+                sourceCurrent={displayed ? () =>
+                  coordinatorRef.current?.store.getFrame()?.target.sourceEpoch === displayed.target.sourceEpoch
+                  : undefined}
                 sideA={pair?.a ?? null}
                 sideB={pair?.b ?? null}
                 dataSide={dataSide}
@@ -1645,7 +1644,13 @@ export function App() {
               ) : null}
               <div data-testid="address" data-owner={explorerNodeId} data-mode={explorerDetail?.mode??"structure"} data-frame-id={displayed?.frameId ?? ""}>
                 {explorerDetail && <strong>{explorerDetail.matrixSource==="weight"?"Weights":"Activations"} · {explorerDetail.ownerId}</strong>}
-                {operationTrace && <p data-testid="nav-result">{operationTrace.resultValue.toPrecision(7)}</p>}
+                {operationTrace && <p data-testid="nav-result">{(dataSide === "diff" && operationTraceB
+                  ? operationTraceB.resultValue - operationTrace.resultValue : operationTrace.resultValue).toPrecision(9)}</p>}
+                {explorerDetail?.tensor?.t != null && <span>H{explorerDetail.tensor.head} t{explorerDetail.tensor.t}
+                  {displayed?.detail.status === "unavailable" && <>
+                    {!displayed.detail.traceA && " · A N/A"}{!displayed.detail.traceB && " · B N/A"}
+                  </>}
+                </span>}
                 {!result?.ok && shellMode === "compare" && <button onClick={runCompare} disabled={loading||running}>Run to inspect activations</button>}
                 {explorerDetail?.mode==="matrix" && matrixPickedFlat!=null && <p>
                   [{Math.floor(matrixPickedFlat/explorerDetail.cols!)}, {matrixPickedFlat%explorerDetail.cols!}]
@@ -1711,6 +1716,12 @@ export function App() {
                 onClick={() => {
                   if (!workerRef.current) return;
                   const frame = displayedRef.current;
+                  if (!frame?.A.source) return;
+                  fdRequest.current = {
+                    run: frame.A.source.runId,
+                    a: sourceCacheKey(frame.A.source) + ":fd:h=0.002:central-v1",
+                    b: frame.B.source ? sourceCacheKey(frame.B.source) + ":fd:h=0.002:central-v1" : null,
+                  };
                   if (generateLive) {
                     if (!frame?.A.source || timelineSnap.playback !== "paused") return;
                     const runId = timelineSnap.runId ?? 0;
