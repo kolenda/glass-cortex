@@ -234,7 +234,26 @@ function boot(clock, options = {}) {
 
 function assertAllConsistent(coord) {
   const frames = coord.publishedFrames();
-  for (const frame of frames) assert.equal(frameIsConsistent(frame), true, `inconsistent frame ${frame.frameId}`);
+  assert.ok(frames.length, "no publication sampled");
+  for (const frame of frames) {
+    assert.equal(frameIsConsistent(frame), true);
+    for (const side of ["A", "B"]) {
+      const expected = frame.target[side].source;
+      const slot = frame[side];
+      if (!expected) {
+        assert.ok(!slot.snapshot);
+        continue;
+      }
+      assert.equal(expected.side, side);
+      assert.deepEqual(slot.source, expected);
+      assert.equal(slot.snapshot.position, expected.p);
+      if (expected.kind === "generate") {
+        assert.equal(expected.branchId, "b" + side);
+        assert.equal(slot.snapshot.sessionId, side === "A" ? 50 : 51);
+        assert.equal(slot.snapshot.values[0], expected.p + (side === "A" ? 0 : 100));
+      } else assert.equal(slot.snapshot.sessionId, expected.sessionId);
+    }
+  }
   return frames;
 }
 
@@ -317,7 +336,8 @@ test("detail change does not require a new snapshot identity", () => {
   box.flushDelay();
   const after = coord.store.getSnapshot().displayed;
   assert.ok(after);
-  if (before?.A.snapshot && after.A.snapshot) assert.equal(after.A.snapshot.position, before.A.snapshot.position);
+  assert.ok(before?.A.snapshot && after.A.snapshot);
+  assert.equal(after.A.snapshot.position, before.A.snapshot.position);
   assert.equal(after.detail.address.outputIndex, 28);
   assertAllConsistent(coord);
   coord.dispose();
@@ -441,8 +461,9 @@ test("seeded random event sequences keep published frames consistent", () => {
     else coord.noteManualTime();
     clock.advance(30);
     box.flushDelay();
-    assertAllConsistent(coord);
+    if (coord.publishedFrames().length) assertAllConsistent(coord);
   }
+  assertAllConsistent(coord);
   assert.equal(coord.getStats().inconsistent, 0);
   coord.dispose();
   timeline.dispose();

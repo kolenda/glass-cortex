@@ -116,6 +116,7 @@ if (!report.ok) {
 
 console.log("\n=== GC.3.2 operation coverage (worker batch) ===");
 console.log("totalCases", report.totalCases);
+assert.equal(report.totalCases, 33_616, "baseline component checks and reconstructions");
 console.log(
   "globalMax",
   JSON.stringify({

@@ -2,6 +2,8 @@
  * GC.4.3F — live LOD3/LOD4, oracle, GPU probe, frozen-upload negative test.
  * Screenshots only at 1366×768 DPR 1 from the main app.
  */
+import { generate, launchOptions, sameCamera, checkPath, readPath, check } from "./gc43-contract.mjs";
+import { installDraw, readDraw, checkDraw, checkFreeze } from "./gc43-draw.mjs";
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -9,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const base = process.env.GC_URL ?? "http://127.0.0.1:5173";
 const shotDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".gc", "screenshots-gc4.3f");
-mkdirSync(shotDir, { recursive: true });
+if (process.env.GC_SHOTS === "1") mkdirSync(shotDir, { recursive: true });
 
 const results = [];
 function pass(detail) {
@@ -21,7 +23,7 @@ function fail(detail) {
   console.error(`FAIL ${detail}`);
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch(launchOptions);
 const page = await browser.newPage({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 });
 page.setDefaultTimeout(90_000);
 page.on("dialog", (d) => d.accept());
@@ -51,7 +53,7 @@ async function play() {
     const follow = page.locator('button[title="Follow live tip"]');
     if (await follow.count()) await follow.first().click();
   }
-  if (await playBtn.isDisabled()) return;
+  if (await playBtn.isDisabled()) throw new Error("COVERAGE: Play disabled");
   await playBtn.click();
 }
 
@@ -63,16 +65,14 @@ async function waitKAdvance(fromK) {
   await page.waitForFunction((k) => window.__gcTimeline.getSnapshot().k !== k, fromK, { timeout: 20_000 });
 }
 
-async function settleDraw({ matchGpu = true } = {}) {
+async function settleDraw() {
   await page.waitForTimeout(220);
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-  if (!matchGpu) return;
   await page.waitForFunction(() => {
     const frame = window.__gcInspection?.getSnapshot?.()?.displayed;
     const canvas = document.querySelector(".scene-stage canvas");
-    const gpu = window.__gcLod34Gpu?.();
     if (!frame || !canvas) return false;
-    return String(canvas.dataset.gcFrameId ?? "") === String(frame.frameId) && (!gpu || gpu.frameId == null || gpu.frameId === frame.frameId);
+    return String(canvas.dataset.gcFrameId ?? "") === String(frame.frameId);
   }, null, { timeout: 15_000 });
 }
 
@@ -212,6 +212,7 @@ async function enterWoDuringPlay() {
   await page.getByTestId("open-matrix-lod3").click();
   await page.waitForFunction(() => window.__gcExplorerDetail?.mode === "matrix");
   await page.waitForFunction(() => window.__gcExplorer?.detail?.pickSx != null);
+  await page.waitForTimeout(800); // allow camera fit to finish before projecting the click
   const hit = await page.evaluate(() => {
     const canvas = document.querySelector(".scene-stage canvas");
     const d = window.__gcExplorer.detail;
@@ -228,15 +229,7 @@ try {
   await waitReady();
   await page.click('[data-testid="mode-generate"]');
   await page.waitForSelector(".gc-gen-timeline");
-  await page.locator(".gt-sides-pick button", { hasText: "A+B" }).click();
-  await page.click(".gt-sampler-trigger");
-  await page.waitForSelector(".gt-sampler-pop");
-  const maxInput = page.locator(".gt-sampler-fields input").nth(3);
-  if (await maxInput.count()) await maxInput.fill("128");
-  await page.click(".gt-sampler-trigger");
-  await page.selectOption('select[aria-label="Tokens per second"]', "2").catch(() => {});
-  await page.click('[data-testid="generate-run"]');
-  await page.waitForFunction(() => window.__gcTimeline.getSnapshot().K >= 1);
+  await generate(page);
   await waitFrame();
   const live = await page.getByTestId("scene-data-source").innerText();
   if (live.includes("live generation") && !live.includes("last comparison")) pass("Generate A+B without Compare");
@@ -257,9 +250,11 @@ try {
   }
   if (lod3.every((s) => s.weight != null && s.weight === lod3[0].weight)) pass(`LOD3 W stayed ${lod3[0].weight}`);
   else fail(`LOD3 W ${JSON.stringify(lod3.map((s) => s.weight))}`);
+  check("LOD3 samples", lod3.every(s => Number.isFinite(s.xA)), true);
   if (new Set(lod3.map((s) => String(s.xA))).size >= 2) pass(`LOD3 x changed ${lod3.map((s) => s.k).join(",")}`);
   else fail(`LOD3 x stuck ${JSON.stringify(lod3.map((s) => s.xA))}`);
   if (lod3.every((s) => s.canvas === 1 && s.detail?.outputIndex == null)) pass("LOD3 canvas and address held");
+  else fail("LOD3 canvas or address changed");
   await pause();
   await waitFrame();
   await settleDraw();
@@ -274,7 +269,7 @@ try {
 
   const gpu3 = lod3paused.gpu;
   if (gpu3 && gpu3.lod === 3 && close(gpu3.weight, lod3oracle.A.W, 1e-5) && close(gpu3.x, lod3oracle.A.x, 1e-5)) {
-    pass("LOD3 GPU probe matches oracle W/x");
+    pass("LOD3 CPU metadata matches oracle W/x");
   } else fail(`LOD3 GPU ${JSON.stringify(gpu3)} oracle x=${lod3oracle.A.x}`);
   if (String(lod3paused.frameId) === String(lod3paused.canvasFrame) && String(lod3paused.frameId) === String(lod3paused.inspectorFrame)) {
     pass(`LOD3 frameId ${lod3paused.frameId} canvas/inspector/store`);
@@ -297,7 +292,7 @@ try {
     }
     return { best, bestL };
   });
-  if (pix3 && pix3.bestL > 30) pass(`LOD3 pixel ${pix3.best.join(",")} L=${pix3.bestL}`);
+  if (pix3 && pix3.bestL > 30) pass(`LOD3 brightness smoke only ${pix3.best.join(",")} L=${pix3.bestL}`);
   else fail(`LOD3 pixel ${JSON.stringify(pix3)}`);
 
   await page.getByTestId("explain-value").click();
@@ -311,14 +306,14 @@ try {
     await waitFrame();
     await page.waitForFunction(() => {
       const path = document.querySelector("[data-testid='term-path']");
-      const y = Number(path?.querySelector("[data-testid='path-y-a']")?.getAttribute("data-value"));
+      const y = Number(path?.querySelector("[data-testid='path-y-a']")?.getAttribute("data-value") ?? NaN);
       const canvas = document.querySelector(".scene-stage canvas");
       return Number.isFinite(y) && canvas?.dataset?.gcOutputLabel === y.toFixed(3);
     });
     lod4.push(await readLive());
     lastK = lod4[lod4.length - 1].k;
   }
-  if (lod4[0].pathW === lod4[2].pathW) pass("LOD4 W constant");
+  if (lod4.every(s => Number.isFinite(s.pathW) && s.pathW === lod4[0].pathW && Number.isFinite(s.pathSum) && Number.isFinite(s.pathProduct))) pass("LOD4 W constant");
   else fail(`LOD4 W ${lod4[0].pathW} vs ${lod4[2].pathW}`);
   if (new Set(lod4.map((s) => String(s.pathProduct))).size >= 2 && new Set(lod4.map((s) => String(s.pathSum))).size >= 2) {
     pass(`LOD4 product and sum changed ${lod4.map((s) => s.k).join(",")}`);
@@ -330,27 +325,23 @@ try {
   const step1 = await readLive();
   await page.locator('button[title="Follow live tip"]').click();
   await play();
-  await page.waitForFunction((k) => window.__gcTimeline.getSnapshot().k !== k || window.__gcTimeline.getSnapshot().playback !== "playing", step1.k, { timeout: 20_000 });
+  await page.waitForFunction((k) => window.__gcTimeline.getSnapshot().k > k, step1.k, { timeout: 20_000 });
   await pause();
   await settleDraw();
   const step2 = await readLive();
   const camB = step2.cam;
-  const camSame =
-    camA &&
-    camB &&
-    Math.abs((camA.position?.[0] ?? 0) - (camB.position?.[0] ?? 0)) < 1e-5 &&
-    Math.abs((camA.zoom ?? 1) - (camB.zoom ?? 1)) < 1e-5;
-  if (camSame || JSON.stringify(camA) === JSON.stringify(camB)) pass("LOD4 camera unchanged between screenshots");
+  const camSame = sameCamera(camA, camB);
+  if (camSame) pass("LOD4 camera unchanged between steps");
   else fail(`LOD4 camera drift ${JSON.stringify({ camA, camB })}`);
 
   const o4 = await oracleFor(step2);
   if (close(step2.pathW, o4.A.W, 1e-6) && close(step2.pathX, o4.A.x, 1e-6) && close(step2.pathProduct, o4.A.c, 1e-5)) {
     pass("LOD4 oracle W/x/c");
   } else fail(`LOD4 oracle live ${JSON.stringify({ w: step2.pathW, x: step2.pathX, c: step2.pathProduct })} vs ${JSON.stringify(o4.A)}`);
-  if (close(step2.pathSum, o4.A.prefixes[4], 1e-5) || close(step2.pathY, o4.A.y, 1e-5)) pass(`LOD4 prefix/y oracle y=${o4.A.y}`);
-  else fail(`LOD4 y ${step2.pathY} vs ${o4.A.y} sum ${step2.pathSum}`);
+  checkPath(await readPath(page), o4.A);
+  pass("LOD4 independent prefix[4] and y, raw and visible");
   if (step2.gpu && step2.gpu.lod === 4 && close(step2.gpu.c, o4.A.c, 1e-4) && close(step2.gpu.weight, o4.A.W, 1e-5)) {
-    pass("LOD4 GPU probe matches oracle");
+    pass("LOD4 CPU metadata matches oracle");
   } else fail(`LOD4 GPU ${JSON.stringify(step2.gpu)}`);
   if (String(step2.frameId) === String(step2.canvasFrame) && step2.outputLabel === Number(step2.pathY).toFixed(3)) {
     pass("LOD4 frameId and Output label");
@@ -361,13 +352,13 @@ try {
   await waitFrame();
   await settleDraw();
   const prev = await readLive();
-  if (prev.k === saved.k - 1 || prev.k < saved.k) pass(`Seek back k=${prev.k}`);
+  if (prev.k === saved.k - 1) pass(`Seek back k=${prev.k}`);
   else fail(`seek back ${prev.k} from ${saved.k}`);
   await page.locator('button[title="Follow live tip"]').click();
   await play();
   const afterFollow = await page.evaluate(() => window.__gcTimeline.getSnapshot());
-  if (afterFollow.playback === "playing" || afterFollow.k === afterFollow.K) {
-    if (afterFollow.playback === "playing") await waitKAdvance(afterFollow.k);
+  if (afterFollow.playback === "playing") {
+    await waitKAdvance(afterFollow.k);
     await pause();
     pass("Follow live and Play resumed");
   } else fail(`Follow live ${JSON.stringify(afterFollow)}`);
@@ -377,7 +368,7 @@ try {
   await settleDraw();
   const plain = await readLive();
   const oPlain = await oracleFor(plain);
-  await page.screenshot({ path: join(shotDir, "live-lod4.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod4.png") });
   if (close(plain.pathY, oPlain.A.y, 1e-5) && close(plain.pathYB, oPlain.B?.y, 1e-5) && close(plain.pathYD, oPlain.dY, 1e-5)) {
     pass(`LOD4 DOM yA/yB/Δ ${plain.pathY} ${plain.pathYB} ${plain.pathYD}`);
   } else fail(`LOD4 DOM ${JSON.stringify({ yA: plain.pathY, yB: plain.pathYB, d: plain.pathYD, o: oPlain })}`);
@@ -391,19 +382,15 @@ try {
   await settleDraw();
   const temporal = await readLive();
   const oTemp = await oracleFor(temporal);
-  await page.screenshot({ path: join(shotDir, "live-lod4-temporal.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod4-temporal.png") });
   const temporalBtn = await page.getByTestId("overlay-temporal").getAttribute("aria-checked");
   if (temporalBtn === "true") pass("Δt overlay enabled");
   else fail("Δt overlay not active");
-  if (temporal.k === kPlain) pass(`temporal screenshot same k=${temporal.k}`);
+  if (temporal.k === kPlain) pass(`temporal step same k=${temporal.k}`);
   else fail(`temporal k changed ${kPlain} -> ${temporal.k}`);
   const camTemp = temporal.cam;
-  const camHeld =
-    camPlain &&
-    camTemp &&
-    Math.abs((camPlain.position?.[0] ?? 0) - (camTemp.position?.[0] ?? 0)) < 1e-5 &&
-    Math.abs((camPlain.zoom ?? 1) - (camTemp.zoom ?? 1)) < 1e-5;
-  if (camHeld || JSON.stringify(camPlain) === JSON.stringify(camTemp)) pass("temporal screenshot same camera");
+  const camHeld = sameCamera(camPlain, camTemp);
+  if (camHeld) pass("temporal step same camera");
   else fail(`temporal camera drift ${JSON.stringify({ camPlain, camTemp })}`);
   if (close(temporal.pathY, oTemp.A.y, 1e-5) && close(temporal.pathYB, oTemp.B?.y, 1e-5) && close(temporal.pathYD, oTemp.dY, 1e-5)) {
     pass("temporal DOM keeps current yA/yB/Δ");
@@ -413,7 +400,7 @@ try {
   if (oTemp.dtY != null && temporal.temporalLabel === oTemp.dtY.toFixed(3)) {
     pass(`Δt label ${temporal.temporalLabel} = y(p)-y(parent) oracle ${oTemp.dtY}`);
   } else fail(`Δt ${temporal.temporalLabel} vs oracle ${oTemp.dtY} parent=${temporal.parentA}`);
-  if (temporal.gpu && close(temporal.gpu.y, oTemp.A.y, 1e-4)) pass("temporal GPU probe keeps current y");
+  if (temporal.gpu && close(temporal.gpu.y, oTemp.A.y, 1e-4)) pass("temporal CPU metadata keeps current y");
   else fail(`temporal GPU y ${temporal.gpu?.y} vs ${oTemp.A.y}`);
 
   await page.click('[aria-label="Previous"]');
@@ -433,34 +420,31 @@ try {
   await page.click('[aria-label="Previous"]');
   await waitFrame();
   await settleDraw();
-  const beforeFreeze = await readLive();
-  await page.evaluate(() => window.__gcSetFreezeGpuUpload?.(true));
-  await page.click('[aria-label="Next"]');
-  await waitFrame();
-  await settleDraw({ matchGpu: false });
-  const frozen = await readLive();
-  const inspectorMoved = frozen.xA !== beforeFreeze.xA || frozen.pathProduct !== beforeFreeze.pathProduct || frozen.k !== beforeFreeze.k;
-  const gpuStuck =
-    frozen.gpu &&
-    beforeFreeze.gpu &&
-    frozen.gpu.x === beforeFreeze.gpu.x &&
-    frozen.gpu.c === beforeFreeze.gpu.c &&
-    frozen.gpu.weight === beforeFreeze.gpu.weight;
-  if (inspectorMoved && gpuStuck && frozen.gpu?.frozen) {
-    pass("frozen GPU upload detected despite live store/inspector");
-  } else {
-    fail(`negative freeze ${JSON.stringify({ inspectorMoved, gpuStuck, before: beforeFreeze.gpu, after: frozen.gpu, x0: beforeFreeze.xA, x1: frozen.xA })}`);
+  await installDraw(page);
+  async function at(k) {
+    await page.locator(".gt-scrub-input").fill(String(k));
+    await page.locator(".gt-scrub-input").dispatchEvent("pointerup");
+    await page.waitForFunction(k => window.__gcInspection.getSnapshot().displayed?.target.k === k, k);
+    await settleDraw();
+    const live = await readLive();
+    check("cursor", live.k, k);
+    check("position", live.pA, 11 + k);
+    const ref = (await oracleFor(live)).A;
+    checkPath(await readPath(page), ref);
+    return { point: await readDraw(page), x: ref.x };
   }
-  await page.evaluate(() => window.__gcSetFreezeGpuUpload?.(false));
-  await page.click('[aria-label="Previous"]');
-  await waitFrame();
-  await page.click('[aria-label="Next"]');
-  await waitFrame();
+  const before = await at(3);
+  checkDraw(before.point, before.x);
+  let frozen;
+  await page.evaluate(() => { window.gcDraw.freeze = true; });
+  try {
+    frozen = await at(2);
+  } finally {
+    await page.evaluate(() => { window.gcDraw.freeze = false; });
+  }
   await settleDraw();
-  const restored = await readLive();
-  const oR = await oracleFor(restored);
-  if (restored.gpu && !restored.gpu.frozen && close(restored.gpu.x, oR.A.x, 1e-4)) pass("GPU upload restored and matches oracle");
-  else fail(`restore GPU ${JSON.stringify(restored.gpu)} vs ${oR.A.x}`);
+  checkFreeze(before.point, frozen.point, await readDraw(page), frozen.x);
+  pass("Wo term/x[3] buffer, projected and isolated pixel, blocked write and recovery");
 
   const legend = await page.evaluate(() => {
     const el = document.querySelector("[data-testid='viz-legend']");

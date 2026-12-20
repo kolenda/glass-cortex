@@ -2,6 +2,7 @@
  * GC.4.3G — live Attention, Differences, FD, cancellation.
  * Screenshots only at 1366×768 DPR 1 from the main app.
  */
+import { generate, launchOptions, observeWorker, checkAttention, checkLogit, check } from "./gc43-contract.mjs";
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -12,7 +13,7 @@ const DOG = "Once upon a time there was a little dog.";
 const CAT = "Once upon a time there was a little cat.";
 const LONG_A = "Once upon a time there was a little dog named Max.";
 const shotDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".gc", "screenshots-gc4.3g");
-mkdirSync(shotDir, { recursive: true });
+if (process.env.GC_SHOTS === "1") mkdirSync(shotDir, { recursive: true });
 
 const results = [];
 function pass(detail) {
@@ -24,8 +25,9 @@ function fail(detail) {
   console.error(`FAIL ${detail}`);
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch(launchOptions);
 const page = await browser.newPage({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 });
+await observeWorker(page);
 page.setDefaultTimeout(90_000);
 page.on("dialog", (d) => d.accept());
 
@@ -49,7 +51,7 @@ async function pause() {
 async function waitFrame() {
   await page.waitForFunction(() => {
     const frame = window.__gcInspection?.getSnapshot?.()?.displayed;
-    return !!frame?.A?.snapshot || !!frame?.B?.snapshot;
+    return !!frame?.A?.snapshot && (frame.target.sides === "A" || !!frame.B?.snapshot);
   });
 }
 
@@ -61,7 +63,7 @@ async function waitIdleInspect() {
 }
 
 async function shot(name) {
-  await page.screenshot({ path: join(shotDir, name), fullPage: false });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, name), fullPage: false });
 }
 
 async function startGenerate({ promptA = DOG, promptB = CAT, sides = "A+B" } = {}) {
@@ -69,20 +71,13 @@ async function startGenerate({ promptA = DOG, promptB = CAT, sides = "A+B" } = {
   await waitReady();
   await page.click('[data-testid="mode-generate"]');
   await page.waitForSelector(".gc-gen-timeline");
-  await page.fill("#prompt-a", promptA);
-  await page.fill("#prompt-b", promptB);
-  if (sides === "A") await page.locator(".gt-sides-pick button", { hasText: /^A$/ }).click();
-  else await page.locator(".gt-sides-pick button", { hasText: "A+B" }).click();
-  await page.click(".gt-sampler-trigger");
-  await page.waitForSelector(".gt-sampler-pop");
-  const maxInput = page.locator(".gt-sampler-fields input").nth(3);
-  if (await maxInput.count()) await maxInput.fill("16");
-  await page.click(".gt-sampler-trigger");
-  await page.selectOption('select[aria-label="Tokens per second"]', "2").catch(() => {});
-  await page.click('[data-testid="generate-run"]');
-  await page.waitForFunction(() => window.__gcTimeline.getSnapshot().K >= 1);
+  await generate(page, { promptA, promptB, sides: sides === "A" ? "A" : "AB" });
   await waitFrame();
   await pause();
+  await waitIdleInspect();
+  await page.locator(".gt-scrub-input").fill("1");
+  await page.locator(".gt-scrub-input").dispatchEvent("pointerup");
+  await page.waitForFunction(() => window.__gcInspection.getSnapshot().displayed?.target.k === 1);
   await waitIdleInspect();
 }
 
@@ -186,7 +181,7 @@ try {
   await page.locator("button", { hasText: /^Attention$/ }).click();
   await page.waitForSelector("[data-testid='attention-table']");
   await page.selectOption('select[aria-label="Attention layer"]', "2");
-  await page.selectOption('select[aria-label="Attention head"]', "0");
+  await page.getByTestId("attention-head").selectOption("0");
   await waitIdleInspect();
   const h0 = await readAttention();
   const oracleH0A = await oracleAttention(h0.idsA, h0.pA, 2, 0);
@@ -197,7 +192,7 @@ try {
   if (oracleH0B && row0 && close(parseProb(row0.b), oracleH0B.row[0], 5e-4)) pass("H0 t0 B matches oracle");
   else fail(`H0 B ${row0?.b} vs ${oracleH0B?.row?.[0]}`);
 
-  await page.selectOption('select[aria-label="Attention head"]', "7");
+  await page.getByTestId("attention-head").selectOption("7");
   const h7 = await readAttention();
   const oracleH7A = await oracleAttention(h7.idsA, h7.pA, 2, 7);
   if (h7.rows[0] && close(parseProb(h7.rows[0].a), oracleH7A.row[0], 5e-4)) pass("H7 t0 A matches oracle");
@@ -211,7 +206,7 @@ try {
   const hist = await readAttention();
   if (hist.k === histK && hist.pA != null && hist.pA < (h7.pA ?? 99)) pass(`attention follows historical k=${hist.k}`);
   else fail(`historical attention ${JSON.stringify({ histK, now: hist.k, pA: hist.pA, prev: h7.pA })}`);
-  if (hist.rows.length === (hist.pA ?? 0) + 1 || hist.rows.length === Math.max((hist.pA ?? 0) + 1, (hist.pB ?? 0) + 1)) {
+  if (hist.rows.length === Math.max((hist.pA ?? 0) + 1, (hist.pB ?? 0) + 1)) {
     pass("historical attention row count matches prefix");
   } else fail(`historical rows ${hist.rows.length} pA=${hist.pA} pB=${hist.pB}`);
 
@@ -221,7 +216,7 @@ try {
   await page.getByRole("button", { name: /^Update$/ }).click();
   await page.waitForFunction(() => {
     const status = document.querySelector("[data-testid='difference-panel'] .gc-inspector-meta")?.textContent ?? "";
-    return /hits/.test(status) || /need/.test(status) || /cleared/.test(status);
+    return /hits/.test(status);
   });
   const ranked = await page.evaluate(() => ({
     status: document.querySelector("[data-testid='difference-panel'] .gc-inspector-meta")?.textContent ?? "",
@@ -250,7 +245,7 @@ try {
     return { rowBg: bg(row), colBg: bg(col), rowColor: color(row), colColor: color(col) };
   });
   const whitish = (c) => /rgba?\(\s*255,\s*255,\s*255/.test(c);
-  if (!whitish(fieldStyle.rowBg) && !whitish(fieldStyle.colBg)) pass("Differences i/j fields are not white");
+  if (fieldStyle.rowBg && fieldStyle.colBg && !whitish(fieldStyle.rowBg) && !whitish(fieldStyle.colBg)) pass("Differences i/j fields are not white");
   else fail(`i/j fields ${JSON.stringify(fieldStyle)}`);
 
   await page.selectOption('[aria-label="Difference metric"]', "score");
@@ -265,8 +260,9 @@ try {
   await page.selectOption('[aria-label="Difference metric"]', "logit");
   await page.getByRole("button", { name: /^Update$/ }).click();
   await page.waitForFunction(() => /hits/.test(document.querySelector("[data-testid='difference-panel'] .gc-inspector-meta")?.textContent ?? ""));
-  const logitHit = page.locator("[data-testid='diff-hit']", { hasText: /Logit.*378|id 378/ }).first();
-  if (await logitHit.count()) {
+  const logitLabels = await page.getByTestId("diff-hit").allInnerTexts();
+  const logitHit = page.getByTestId("diff-hit").nth(checkLogit(logitLabels, 378));
+  {
     const title = await logitHit.innerText();
     if (/W\[/.test(title)) fail(`logit title still weight ${title}`);
     else pass(`logit ranking title ${title}`);
@@ -285,15 +281,14 @@ try {
     await page.locator('button[title="Previous view"]').click();
     await page.waitForSelector("[data-testid='difference-panel']");
     const backHits = await page.locator("[data-testid='diff-hit']").count();
-    if (backHits > 0) pass("Back restores Differences ranking");
+    checkLogit(await page.getByTestId("diff-hit").allInnerTexts(), 378);
+    if (backHits === logitLabels.length) pass("Back restores Differences ranking");
     else fail("Back lost Differences ranking");
-  } else {
-    fail("logit 378 missing from logit ranking");
-    await shot("diff-ranking-fixed.png");
   }
 
   await page.click('[aria-label="Next"]');
   await waitFrame();
+  await page.waitForFunction(k => window.__gcInspection.getSnapshot().displayed?.target.k === k, histK + 1);
   const afterSeek = await page.evaluate(() => ({
     status: document.querySelector("[data-testid='difference-panel'] .gc-inspector-meta")?.textContent ?? "",
     hits: document.querySelectorAll("[data-testid='difference-panel'] .gc-diff-list li").length,
@@ -323,14 +318,17 @@ try {
   if (sensAfterSeek === "0") pass("stale FD hidden after time change");
   else fail(`FD still ready after seek ${sensAfterSeek}`);
 
+  await page.waitForFunction(() => window.gcTraffic.filter(e => e.type === "sensitivityDone").length === 2);
+  const fdMark = await page.evaluate(() => window.gcTraffic.length);
   await page.getByTestId("compute-sensitivity").click();
-  await page.waitForTimeout(120);
-  await page.locator("[data-testid='difference-panel']").count();
-  await page.evaluate(() => {
-    const btn = document.querySelector('[data-testid="compute-sensitivity"]');
-    btn?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
   await page.click('[aria-label="Play"]');
+  await page.waitForFunction(mark => window.gcTraffic.slice(mark).some(e => e.type === "sensitivityDone"), fdMark);
+  const fd = await page.evaluate(mark => window.gcTraffic.slice(mark), fdMark);
+  const sent = fd.findIndex(e => e.type === "computeFibers");
+  const cancelled = fd.findIndex(e => e.type === "cancelAnalysis");
+  const done = fd.findIndex(e => e.type === "sensitivityDone");
+  check("FD in flight", sent >= 0 && sent < cancelled && cancelled < done, true);
+  check("FD reply", [fd[done].runId, fd[done].ok, fd[done].error], [fd[sent].runId, false, "cancelled"]);
   await page.waitForTimeout(400);
   await pause();
   await waitIdleInspect();
@@ -349,8 +347,8 @@ try {
   });
   if (after.canvas === 1) pass("single canvas kept");
   else fail(`canvas count ${after.canvas}`);
-  if (after.idsA.length >= beforePlay.idsA.length) pass("history kept through analyses");
-  else fail("history shrank");
+  if (beforePlay.idsA.length > 0 && beforePlay.idsA.every((id, i) => after.idsA[i] === id)) pass("history kept through analyses");
+  else fail("history missing or changed");
 
   await startGenerate({ sides: "A" });
   await page.locator("button", { hasText: /^Attention$/ }).click();
@@ -362,7 +360,8 @@ try {
   await startGenerate({ promptA: LONG_A, promptB: CAT });
   await page.locator("button", { hasText: /^Attention$/ }).click();
   await page.waitForSelector("[data-testid='attention-table']");
-  await page.selectOption('select[aria-label="Attention head"]', "7");
+  await page.getByTestId("attention-head").selectOption("7");
+  await page.selectOption('select[aria-label="Attention layer"]', "4");
   const unequal = await readAttention();
   if (unequal.pA != null && unequal.pB != null && unequal.pA !== unequal.pB) pass(`unequal prefixes pA=${unequal.pA} pB=${unequal.pB}`);
   else fail(`prefixes not unequal ${unequal.pA}/${unequal.pB}`);
@@ -372,8 +371,9 @@ try {
     pass("Δ only on common t, longer side keeps its own row");
   } else fail(`unequal row ${JSON.stringify(extra)}`);
   const oracleUnequal = await oracleAttention(unequal.idsA, unequal.pA, 4, 7);
-  if (unequal.rows[0] && close(parseProb(unequal.rows[0].a), oracleUnequal.row[0], 5e-4)) pass("unequal H7 uses A's own stride");
-  else fail(`unequal oracle ${unequal.rows[0]?.a} vs ${oracleUnequal.row[0]}`);
+  const oracleB = await oracleAttention(unequal.idsB, unequal.pB, 4, 7);
+  checkAttention(unequal.rows, oracleUnequal.row, oracleB.row);
+  pass("unequal H7 all A and B probabilities and masks");
   await shot("live-unequal-prefix.png");
 
   await page.locator("button", { hasText: /^Explorer$/ }).click();
@@ -384,11 +384,27 @@ try {
   const unequalLabels = await page.evaluate(() =>
     [...document.querySelectorAll("[data-testid='diff-hit']")].map((el) => el.textContent ?? ""),
   );
+  check("unequal ranking populated", unequalLabels.length > 0, true);
   if (unequalLabels.some((t) => /W\[\d+,\s*\d+\]/.test(t))) fail(`unequal sign-flip labeled as W ${unequalLabels.find((t) => /W\[/.test(t))}`);
   else pass("unequal prefix ranking keeps activation/logit addresses");
-  await page.getByTestId("diff-cancel").click();
-  await page.waitForTimeout(100);
-  pass("Cancel ranking control is reachable");
+  // Start a new, expensive ranking and cancel it in the same browser task.
+  const mark = await page.evaluate(() => window.gcTraffic.length);
+  await page.evaluate(() => {
+    const select = document.querySelector('[aria-label="Difference metric"]');
+    select.value = "contribution";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector('[data-testid="diff-cancel"]').click();
+  });
+  await page.waitForFunction(mark => window.gcTraffic.slice(mark).some(e =>
+    e.type === "analyzeDifferences" && e.direction === "in"), mark);
+  const traffic = await page.evaluate(mark => window.gcTraffic.slice(mark), mark);
+  const req = traffic.find(e => e.direction === "out" && e.type === "analyzeDifferences");
+  const pair = traffic.filter(e => e.requestId === req.requestId);
+  check("cancel.order", pair.map(e => e.type), ["analyzeDifferences", "cancelAnalysis", "analyzeDifferences"]);
+  check("cancel.reply", [pair[2].ok, pair[2].error], [false, "cancelled"]);
+  check("cancel.status", await page.locator("[data-testid='difference-panel'] .gc-inspector-meta").first().innerText(), "Ranking cancelled.");
+  check("cancel.hits", await page.getByTestId("diff-hit").count(), 0);
+  pass("Cancel matched in-flight ranking and cleared results");
 
   await page.click('[data-testid="mode-compare"]');
   await page.waitForSelector("button.primary");
@@ -402,13 +418,14 @@ try {
   await page.selectOption('[aria-label="Difference metric"]', "logit");
   await page.getByRole("button", { name: /^Update$/ }).click();
   await page.waitForFunction(() => /hits/.test(document.querySelector("[data-testid='difference-panel'] .gc-inspector-meta")?.textContent ?? ""));
+  checkLogit(await page.getByTestId("diff-hit").allInnerTexts(), 378);
   const compareLogit = await page.locator("[data-testid='diff-hit']").first().innerText();
   if (/Logit/.test(compareLogit) && !/W\[/.test(compareLogit)) pass(`Compare logit label ${compareLogit}`);
   else fail(`Compare logit label ${compareLogit}`);
 
-  const held = await page.evaluate(() => window.__gcInspection.getSnapshot().displayed);
-  if (held?.A?.status === "ready" || held?.A?.status === "held") pass(`held/ready slot ${held.A.status}`);
-  else fail(`slot ${held?.A?.status}`);
+  const ready = await page.evaluate(() => window.__gcInspection.getSnapshot().displayed);
+  check("Compare slots", [ready.A.status, ready.B.status], ["ready", "ready"]);
+  pass("completed Compare pair is ready");
 } catch (err) {
   fail(err instanceof Error ? err.message : String(err));
 } finally {

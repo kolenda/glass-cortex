@@ -2,6 +2,7 @@
  * GC.4.3C — live inspection on the main app, worker and WASM.
  * Screenshots only at 1366×768 DPR 1.
  */
+import { generate, launchOptions, drag, checkDrag, check } from "./gc43-contract.mjs";
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -11,7 +12,7 @@ const base = process.env.GC_URL ?? "http://127.0.0.1:5173";
 const DOG = "Once upon a time there was a little dog.";
 const CAT = "Once upon a time there was a little cat.";
 const shotDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".gc", "screenshots-gc4.3c");
-mkdirSync(shotDir, { recursive: true });
+if (process.env.GC_SHOTS === "1") mkdirSync(shotDir, { recursive: true });
 
 const results = [];
 function pass(detail) {
@@ -23,7 +24,7 @@ function fail(detail) {
   console.error(`FAIL ${detail}`);
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch(launchOptions);
 const page = await browser.newPage({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 });
 page.setDefaultTimeout(90_000);
 page.on("dialog", (d) => d.accept());
@@ -66,34 +67,12 @@ async function waitFrame() {
   await page.waitForFunction(() => !!window.__gcInspection?.getSnapshot?.()?.displayed?.A?.snapshot);
 }
 
-async function waitLod4Ready() {
-  await page.waitForFunction(() => {
-    const frame = window.__gcInspection?.getSnapshot?.()?.displayed;
-    const path = document.querySelector("[data-testid='term-path']");
-    const canvas = document.querySelector(".scene-stage canvas");
-    const status = frame?.detail?.status;
-    const y = Number(path?.querySelector("[data-testid='path-y-a']")?.getAttribute("data-value"));
-    const product = Number(path?.querySelector("[data-testid='path-product-a']")?.getAttribute("data-value"));
-    const contrib = Number(document.querySelector("[data-testid='contrib-a']")?.getAttribute("data-value"));
-    const out = canvas?.dataset?.gcOutputLabel;
-    return (
-      (status === "ready" || status === "held") &&
-      !!frame?.detail?.traceA &&
-      !!path &&
-      Number.isFinite(y) &&
-      Number.isFinite(product) &&
-      Number.isFinite(contrib) &&
-      Math.abs(product - contrib) <= 2e-5 &&
-      out === y.toFixed(3)
-    );
-  });
-}
-
 async function readConsistentLod4() {
   const started = Date.now();
   while (Date.now() - started < 20_000) {
     const sample = await readInspector();
     if (
+      sample.k === sample.frameK && sample.pos === 11 + sample.k &&
       sample.yA != null &&
       sample.outputLabel === sample.yA.toFixed(3) &&
       sample.pathProduct != null &&
@@ -114,6 +93,8 @@ function close(a, b, eps = 2e-5) {
 }
 
 function assertLod4Math(sample, label) {
+  check("Wo address", [sample.detail?.ownerId, sample.detail?.outputIndex, sample.detail?.termIndex], ["block/2/10", 28, 3]);
+  check("Wo fields", [sample.pathX, sample.pathXB, sample.pathW, sample.pathSum].every(Number.isFinite), true);
   const productA = sample.pathX * sample.pathW;
   const productB = sample.pathXB * sample.pathW;
   if (!close(sample.pathProduct, sample.cA) || !close(sample.pathProduct, productA, 2e-4)) {
@@ -136,7 +117,7 @@ function assertLod4Math(sample, label) {
     fail(`${label}: y delta ${sample.pathYD}`);
     return false;
   }
-  const y = Number(sample.result);
+  const y = sample.result?.trim() ? Number(sample.result) : NaN;
   if (!close(y, sample.yA, 2e-5)) {
     fail(`${label}: nav result ${sample.result} != yA ${sample.yA}`);
     return false;
@@ -212,6 +193,7 @@ async function enterWo() {
   await page.getByTestId("open-matrix-lod3").click();
   await page.waitForFunction(() => window.__gcExplorerDetail?.mode === "matrix");
   await page.waitForFunction(() => window.__gcExplorer?.detail?.pickSx != null);
+  await page.waitForTimeout(800); // allow camera fit to finish before projecting the click
   const hit = await page.evaluate(() => {
     const canvas = document.querySelector(".scene-stage canvas");
     const d = window.__gcExplorer.detail;
@@ -229,29 +211,18 @@ try {
 
   await page.click('[data-testid="mode-generate"]');
   await page.waitForSelector(".gc-gen-timeline");
-  await page.locator(".gt-sides-pick button", { hasText: "A+B" }).click();
-  await page.click(".gt-sampler-trigger");
-  await page.waitForSelector(".gt-sampler-pop");
-  const maxInput = page.locator(".gt-sampler-fields input").nth(3);
-  if (await maxInput.count()) await maxInput.fill("128");
-  await page.click(".gt-sampler-trigger");
-  await page.selectOption('select[aria-label="Tokens per second"]', "2").catch(() => {});
-  await page.click('[data-testid="generate-run"]');
-  await page.waitForFunction(() => {
-    const s = window.__gcTimeline.getSnapshot();
-    return s.phase === "ready" || s.K >= 1;
-  });
+  await generate(page);
   await waitFrame();
   const live = await page.getByTestId("scene-data-source").innerText();
   if (live.includes("live generation") && !live.includes("last comparison")) pass("Generate without Compare shows live generation");
   else fail(`source ${live}`);
 
   await play();
-  await page.screenshot({ path: join(shotDir, "live-lod1-playing.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod1-playing.png") });
 
   const hit = await enterWo();
   if (hit.flat === 28 * 64 + 3) pass("picked Wo[28,3]");
-  else pass(`picked matrix flat ${hit.flat}`);
+  else fail(`picked matrix flat ${hit.flat}`);
 
   await play();
   const lod3 = [];
@@ -263,6 +234,7 @@ try {
     lod3.push(sample);
     lastK = sample.k;
   }
+  check("LOD3 samples", lod3.every(s => Number.isFinite(s.xA)), true);
   const weights = lod3.map((s) => s.weight);
   if (weights.every((w) => w != null && w === weights[0])) pass(`LOD3 W stayed ${weights[0]}`);
   else fail(`LOD3 W ${JSON.stringify(weights)}`);
@@ -270,7 +242,7 @@ try {
   else fail(`LOD3 W ${weights[0]} is not L2 Wo[28,3]`);
   if (new Set(lod3.map((s) => String(s.xA))).size >= 2) pass(`LOD3 x changed across k ${lod3.map((s) => s.k).join(",")}`);
   else fail(`LOD3 x stuck ${JSON.stringify(lod3.map((s) => ({ k: s.k, x: s.xA, pos: s.pos })))}`);
-  await page.screenshot({ path: join(shotDir, "live-lod3-wo.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod3-wo.png") });
 
   const explain = page.getByTestId("explain-value");
   await explain.click();
@@ -283,16 +255,16 @@ try {
     lod4.push(await readConsistentLod4());
     lastK = lod4[lod4.length - 1].k;
   }
-  await page.screenshot({ path: join(shotDir, "live-lod4-wo-fixed-step1.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod4-wo-fixed-step1.png") });
   await waitKAdvance(lod4[lod4.length - 1].k);
   const stepLater = await readConsistentLod4();
-  await page.screenshot({ path: join(shotDir, "live-lod4-wo-fixed-step2.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod4-wo-fixed-step2.png") });
   if (lod4[0].k !== stepLater.k) pass(`LOD4 k ${lod4[0].k} -> ${stepLater.k}`);
   else fail("LOD4 k did not advance");
   if (lod4[0].pathW != null && lod4[0].pathW === stepLater.pathW) pass("LOD4 W constant");
   else fail(`LOD4 W ${lod4[0].pathW} vs ${stepLater.pathW}`);
   const lod4Math = [...lod4, stepLater].every((sample, i) => assertLod4Math(sample, `LOD4 play ${i}`));
-  if (lod4Math) pass("LOD4 play products, sums source, y and Output match both sides");
+  if (lod4Math) pass("LOD4 play products and y match both sides, Output matches A");
   if (new Set(lod4.map((s) => String(s.pathProduct))).size >= 2 && new Set(lod4.map((s) => String(s.pathSum))).size >= 2) {
     pass(`LOD4 product and sum changed across k ${lod4.map((s) => s.k).join(",")}`);
   } else fail(`LOD4 product/sum stuck ${JSON.stringify(lod4.map((s) => ({ k: s.k, p: s.pathProduct, sum: s.pathSum, out: s.outputLabel })))}`);
@@ -307,6 +279,7 @@ try {
   if (assertLod4Math(saved, "LOD4 pause")) pass("LOD4 pause values consistent");
   await page.click('[aria-label="Previous"]');
   const prev = await readConsistentLod4();
+  check("Previous", prev.k, saved.k - 1);
   if (assertLod4Math(prev, "LOD4 seek back")) pass("LOD4 seek back values consistent");
   await page.click('[aria-label="Next"]');
   const restored = await readConsistentLod4();
@@ -330,17 +303,15 @@ try {
   if (assertLod4Math(followed, "LOD4 follow live")) pass("Follow live and Play resumed with consistent LOD4");
   else fail("Follow live LOD4 inconsistent");
 
-  const slider = page.locator(".gt-scrub-input");
-  for (let i = 0; i < 100; i++) {
-    const box = await slider.boundingBox();
-    if (!box) break;
-    await page.mouse.move(box.x + (box.width * (i % 10)) / 10, box.y + box.height / 2);
-    await page.mouse.down();
-    await page.mouse.up();
-  }
-  await pause();
-  await waitFrame();
-  pass("100 slider moves kept a displayed frame");
+  const events = await drag(page);
+  checkDrag(events);
+  const last = events.inputs.at(-1);
+  await page.waitForFunction(k => {
+    const state = window.__gcInspection.getSnapshot();
+    return !state.pending && state.displayed?.target.k === k && state.displayed.A.snapshot && state.displayed.B.snapshot;
+  }, last);
+  check("slider.final", await page.evaluate(() => window.__gcTimeline.getSnapshot().k), last);
+  pass("100 trusted slider moves, final k displayed on both sides");
 
   await page.click('[data-testid="mode-compare"]');
   await page.fill("#prompt-a", "Hello.");
@@ -348,11 +319,11 @@ try {
   await page.click("button.primary");
   await page.waitForFunction(() => window.__gcLast?.ok);
   await page.click('[data-testid="mode-generate"]');
-  await page.click('[data-testid="generate-run"]');
+  await generate(page);
   await page.waitForFunction(() => window.__gcTimeline.getSnapshot().runId != null);
   await waitFrame();
   const after = await page.getByTestId("scene-data-source").innerText();
-  if (after.includes("live generation") || after.includes("Displaying k=")) pass("Generate after Compare uses live data");
+  if (after.includes("live generation") && !after.includes("last comparison")) pass("Generate after Compare uses live data");
   else fail(`after compare ${after}`);
 
   await pause();
@@ -361,20 +332,20 @@ try {
   else fail("Compare missing after return");
 
   await page.click('[data-testid="mode-generate"]');
-  await page.locator(".gt-sides-pick button", { hasText: /^A$/ }).click();
-  await page.click('[data-testid="generate-run"]');
+  await generate(page, { sides: "A" });
   await page.waitForFunction(() => window.__gcTimeline.getSnapshot().sides?.A && !window.__gcTimeline.getSnapshot().sides?.B);
   await waitFrame();
   const aOnly = await page.evaluate(() => window.__gcInspection.getSnapshot().displayed);
   if (aOnly?.deltaAvailable === false) pass("A without B disables delta");
   else fail(`A-only ${JSON.stringify({ d: aOnly?.deltaAvailable, b: aOnly?.B?.status })}`);
 
-  await page.selectOption('select[aria-label="Tokens per second"]', "20").catch(() => {});
+  await page.selectOption('select[aria-label="Tokens per second"]', "20");
+  check("config.rate", await page.evaluate(() => window.__gcTimeline.getSnapshot().rate), 20);
   await play();
   await page.waitForTimeout(1000);
   await pause();
   const lag = await page.evaluate(() => window.__gcInspection.getSnapshot());
-  if (lag.displayed) pass(`20 tok/s displayed frame ${lag.displayed.frameId} lag=${lag.displayed.lag?.label ?? "none"}`);
+  if (lag.displayed?.A.snapshot && lag.displayed.target.k > aOnly.target.k) pass(`20 tok/s displayed frame ${lag.displayed.frameId} lag=${lag.displayed.lag?.label ?? "none"}`);
   else fail("no frame after 20 tok/s");
 } catch (err) {
   fail(err instanceof Error ? err.message : String(err));

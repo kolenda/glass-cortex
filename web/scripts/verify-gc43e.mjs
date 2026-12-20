@@ -2,6 +2,7 @@
  * GC.4.3E — live LOD0–2 scales, residual fibers, legend, GPU stability.
  * Screenshots only at 1366×768 DPR 1 from the main app.
  */
+import { generate, launchOptions, observeWorker, sameCamera, check } from "./gc43-contract.mjs";
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -9,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const base = process.env.GC_URL ?? "http://127.0.0.1:5173";
 const shotDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".gc", "screenshots-gc4.3e");
-mkdirSync(shotDir, { recursive: true });
+if (process.env.GC_SHOTS === "1") mkdirSync(shotDir, { recursive: true });
 
 const results = [];
 function pass(detail) {
@@ -21,7 +22,7 @@ function fail(detail) {
   console.error(`FAIL ${detail}`);
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch(launchOptions);
 const page = await browser.newPage({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 });
 page.setDefaultTimeout(90_000);
 page.on("dialog", (d) => d.accept());
@@ -51,7 +52,7 @@ async function waitFrame() {
 async function enterExplorer() {
   const explorerTab = page.locator("button.gc-mode, button", { hasText: /^Explorer$/ });
   if (await explorerTab.count()) await explorerTab.first().click();
-  await page.waitForFunction(() => window.__gcViewMode === "explorer" || !!document.querySelector("[data-testid='viz-legend']"));
+  await page.waitForFunction(() => window.__gcViewMode === "explorer" && !!document.querySelector("[data-testid='viz-legend']"));
 }
 
 function close(a, b, eps = 2e-5) {
@@ -59,19 +60,12 @@ function close(a, b, eps = 2e-5) {
 }
 
 try {
+  await observeWorker(page);
   await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
   await waitReady();
   await page.click('[data-testid="mode-generate"]');
   await page.waitForSelector(".gc-gen-timeline");
-  await page.locator(".gt-sides-pick button", { hasText: "A+B" }).click();
-  await page.click(".gt-sampler-trigger");
-  await page.waitForSelector(".gt-sampler-pop");
-  const maxInput = page.locator(".gt-sampler-fields input").nth(3);
-  if (await maxInput.count()) await maxInput.fill("128");
-  await page.click(".gt-sampler-trigger");
-  await page.selectOption('select[aria-label="Tokens per second"]', "2").catch(() => {});
-  await page.click('[data-testid="generate-run"]');
-  await page.waitForFunction(() => window.__gcTimeline.getSnapshot().K >= 1);
+  await generate(page);
   await waitFrame();
   await enterExplorer();
   await pause();
@@ -87,7 +81,7 @@ try {
   await page.getByTestId("explorer-lod-0").click();
   await page.waitForFunction(() => window.__gcLod === 0);
   await page.waitForFunction(() => window.__gcLiveRender?.lod === 0);
-  await page.screenshot({ path: join(shotDir, "live-lod0.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod0.png") });
 
   const lod0 = await page.evaluate(() => {
     const frame = window.__gcInspection.getSnapshot().displayed;
@@ -120,6 +114,7 @@ try {
   await page.getByTestId("explorer-lod-1").click();
   await page.waitForFunction(() => window.__gcLod === 1);
   await page.waitForFunction(() => (window.__gcLiveRender?.residualFibers ?? 0) === 256);
+  await page.waitForTimeout(800);
   const cam1 = await page.evaluate(() => window.__gcCamera?.() ?? null);
   const lod1a = await page.evaluate(() => {
     const frame = window.__gcInspection.getSnapshot().displayed;
@@ -140,7 +135,7 @@ try {
       legend: document.querySelector("[data-testid='legend-gradient']") != null,
     };
   });
-  await page.screenshot({ path: join(shotDir, "live-lod1-step1.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod1-step1.png") });
   if (lod1a.fibers === 256) pass("LOD1 residual fibers 256");
   else fail(`residual fibers ${lod1a.fibers}`);
   if (lod1a.legend) pass("LOD1 legend gradient visible");
@@ -168,7 +163,7 @@ try {
       programs: window.__gcLiveRender.programs,
     };
   });
-  await page.screenshot({ path: join(shotDir, "live-lod1-step2.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod1-step2.png") });
   if (lod1b.k !== lod1a.k) pass(`LOD1 k ${lod1a.k} -> ${lod1b.k}`);
   else fail("LOD1 k did not change");
   if (lod1a.geometries === lod1b.geometries && lod1a.programs === lod1b.programs) {
@@ -176,12 +171,8 @@ try {
   } else {
     fail(`GPU alloc grew geo ${lod1a.geometries}->${lod1b.geometries} prog ${lod1a.programs}->${lod1b.programs}`);
   }
-  const camSame =
-    cam1 &&
-    cam2 &&
-    Math.abs(cam1.position?.[0] - cam2.position?.[0]) < 1e-5 &&
-    Math.abs((cam1.zoom ?? 1) - (cam2.zoom ?? 1)) < 1e-5;
-  if (camSame || JSON.stringify(cam1) === JSON.stringify(cam2)) pass("LOD1 camera unchanged between tokens");
+  const camSame = sameCamera(cam1, cam2);
+  if (camSame) pass("LOD1 camera unchanged between tokens");
   else fail(`camera drift ${JSON.stringify({ cam1, cam2 })}`);
 
   const savedK = lod1b.k;
@@ -214,7 +205,7 @@ try {
     const r = Math.min(1, Math.abs(v) / Math.max(M, 1e-8));
     return Math.log1p(40 * r) / Math.log(41);
   }, savedValue);
-  if (close(intensityAgain, savedIntensity, 1e-5) || savedIntensity == null) {
+  if (close(intensityAgain, savedIntensity, 1e-5)) {
     pass("identical residual value maps to identical intensity");
   } else fail(`intensity ${savedIntensity} vs ${intensityAgain}`);
 
@@ -235,14 +226,14 @@ try {
     }
     return { sample, best, bestL };
   });
-  if (pixels && pixels.bestL > 40) pass(`pixel sample ${pixels.best.join(",")} L=${pixels.bestL} value=${pixels.sample.value}`);
+  if (pixels && pixels.bestL > 40) pass(`LOD1 brightness smoke only ${pixels.best.join(",")} L=${pixels.bestL} value=${pixels.sample.value}`);
   else fail(`pixel sample ${JSON.stringify(pixels)}`);
 
   await page.locator(".gc-explorer-tree button", { hasText: /^Block L2$/ }).first().click();
   await page.locator(".gc-explorer-tree button", { hasText: /^Block L2$/ }).first().dblclick();
   await page.waitForFunction(() => window.__gcLod === 2);
   await page.waitForFunction(() => window.__gcLiveRender?.lod === 2);
-  await page.screenshot({ path: join(shotDir, "live-lod2.png") });
+  if (process.env.GC_SHOTS === "1") await page.screenshot({ path: join(shotDir, "live-lod2.png") });
   const lod2 = await page.evaluate(() => {
     const frame = window.__gcInspection.getSnapshot().displayed;
     const snap = frame.A.snapshot;
@@ -304,7 +295,7 @@ try {
     const frame = window.__gcInspection.getSnapshot().displayed;
     return { a: frame.A.status, b: frame.B.status, lag: frame.lag };
   });
-  if (held.a && held.b) pass(`held/status A=${held.a} B=${held.b}`);
+  if (held.a === "ready" && held.b === "ready") pass(`paused/status A=${held.a} B=${held.b}`);
   else fail(`held ${JSON.stringify(held)}`);
 
   await page.getByTestId("focus-mode").click();
@@ -324,7 +315,7 @@ try {
   pass("Follow live Play Pause");
 
   const lod2pixel = await page.evaluate(() => {
-    const pick = (window.__gcExplorer?.picks ?? []).find((p) => p.id === "block/2/10" || p.id === "block/2/17");
+    const pick = (window.__gcExplorer?.picks ?? []).find((p) => p.id === "block/2/10");
     if (!pick || !window.__gcSamplePixel) return null;
     let bestL = -1;
     let best = [0, 0, 0, 0];
@@ -340,11 +331,11 @@ try {
     }
     return { pick: pick.id, best, bestL };
   });
-  if (lod2pixel && lod2pixel.bestL > 40) pass(`LOD2 pixel ${lod2pixel.pick} ${lod2pixel.best.join(",")}`);
+  if (lod2pixel && lod2pixel.bestL > 40) pass(`LOD2 brightness smoke only ${lod2pixel.pick} ${lod2pixel.best.join(",")}`);
   else fail(`LOD2 pixel ${JSON.stringify(lod2pixel)}`);
 
-  const sens = await page.evaluate(() => window.__gcInspection.getSnapshot().displayed);
-  if (sens) pass("no automatic FD required for live LOD view");
+  check("automatic FD", await page.evaluate(() => window.gcTraffic.filter(e => e.direction === "out" && ["computeFibers", "computeSensitivity"].includes(e.type)).length), 0);
+  pass("no automatic FD request");
 } catch (err) {
   fail(err instanceof Error ? err.message : String(err));
 } finally {
