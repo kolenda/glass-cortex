@@ -1357,6 +1357,8 @@ label.chk {
   left: 12px;
   bottom: 52px;
   z-index: 4;
+  box-sizing: border-box;
+  width: 280px;
   max-width: min(280px, calc(100% - 24px));
   padding: 0.28rem 0.45rem;
   border: 1px solid rgba(148, 163, 184, 0.28);
@@ -1366,6 +1368,7 @@ label.chk {
   pointer-events: auto;
 }
 .gc-viz-legend--compact {
+  width: 220px;
   max-width: min(220px, calc(100% - 24px));
 }
 .gc-viz-legend-sr {
@@ -1402,7 +1405,7 @@ label.chk {
 }
 .gc-viz-legend-scale {
   list-style: none;
-  margin: 0.25rem 0 0.15rem -1rem;
+  margin: 0.25rem 0 0.15rem;
 }
 .gc-viz-legend-scale-meta {
   font-variant-numeric: tabular-nums;
@@ -1415,11 +1418,17 @@ label.chk {
 }
 .gc-viz-legend-stops {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 0.1rem 0.3rem;
   font-size: 0.58rem;
   font-variant-numeric: tabular-nums;
   margin-top: 0.12rem;
   color: #dbe7f3;
+}
+.gc-viz-legend-stops span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .gc-viz-legend-overflow {
   color: #fbbf24;

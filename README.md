@@ -1,10 +1,47 @@
 # GlassCortex
 
-GlassCortex is a browser-based 3D inspector for comparing transformer runs using Stories260K. See [architecture](docs/architecture.md) for the model, runtime and interpretation limits.
+An interactive 3D explorer for understanding how a
+transformer language model works from the inside.
 
-## Run locally
+Run a real language model directly in your browser,
+compare prompts and explore the computations behind
+each prediction.
 
-Requirements: Python 3.10+, Node.js 24, CMake 3.20+, Ninja and Emscripten (the CI build uses 4.0.10). From the repository root on Windows PowerShell, with Emscripten installed:
+![Fibers view showing activations and sensitivity connections](docs/images/fibers.png)
+
+## Key features
+
+- Explore transformer components and activations in an interactive 3D scene, from layers down to individual computations.
+- Compare two prompts using side A, side B and Δ (B − A), or inspect positions along a generation timeline.
+- Inspect attention by layer, head and token, and examine model weights, activations and contributions.
+- Compute sensitivity on demand and display selected connections between layers in Fibers.
+- Run inference locally in the browser with WebAssembly; no inference backend is required.
+
+![Explorer view of the Wo weight matrix](docs/images/explorer.png)
+
+The Explorer shows the attention output projection **Wo** as a 64 × 64 weight matrix. Select a cell to inspect its weight and the corresponding input, output and contribution values.
+
+## Getting started
+
+Follow the local setup below and open the development URL. The initial comparison uses `The dog runs` as A and `The cat runs` as B. Select a token, switch between A, B and Δ, and explore a layer in Explorer. In Fibers, choose **Compute sensitivity** to show sensitivity connections for the selected positions.
+
+## How it works
+
+A Web Worker loads the model and the WebAssembly inference engine, runs the prompts and returns inspection data to the interface. The 3D views and Inspector display values from those computations. Token positions are selected independently for A and B; different prompts can tokenize differently.
+
+Weights are learned model parameters. Attention values are normalized weights over tokens for a particular layer and head. Sensitivity measures how changes to one activation affect another; it is computed separately on demand. Attention and sensitivity are useful views of a computation, not complete explanations or proof of causation.
+
+## Model and architecture
+
+GlassCortex uses the FP32 Stories260K model and its 512-token tokenizer. It has five transformer layers, a 64-dimensional residual stream, eight query heads and four key/value heads per layer, and a 512-position context. See [architecture](docs/architecture.md) for the runtime and interpretation details.
+
+## Technology stack
+
+The interface uses React, TypeScript, Three.js and React Three Fiber, built with Vite. The C/C++ inference engine adapts llama2.c and is compiled with Emscripten to WebAssembly.
+
+## Building and running locally
+
+Requirements: Python 3.10+, Node.js 24, CMake 3.20+, Ninja and Emscripten (CI uses 4.0.10). From the repository root on Windows PowerShell, with Emscripten installed:
 
 ```powershell
 py -3 tools/model.py --fetch
@@ -14,13 +51,13 @@ npm ci
 npm run dev
 ```
 
-Open <http://127.0.0.1:5173/>. The model and tokenizer are downloaded separately and validated against pinned hashes. The WASM build script writes the runtime to `public/wasm/`.
+Open the planned demo at https://kolenda.github.io/glass-cortex/ once published, or use the local development URL printed by Vite. The model and tokenizer are downloaded separately and validated against pinned hashes. The build script puts the runtime in `public/wasm/`. On Linux, use the WASM build commands in the [Pages workflow](.github/workflows/pages.yml), then fetch the model and run the npm commands above.
 
-For a production build, run `npm run build` in `web/`; `npm run preview` serves it locally. On Linux, build WASM with the commands in [the Pages workflow](.github/workflows/pages.yml), then run `python3 tools/model.py --fetch` and the npm commands above.
+For a production build, run `npm run build` in `web/`, followed by `npm run preview` to serve it locally. For the planned GitHub Pages base path, use `npm run build -- --base=/glass-cortex/`. The intended demo address is `https://kolenda.github.io/glass-cortex/`; publication is pending.
 
-## Tests
+## Testing
 
-Run `npm run test:unit` in `web/`. For native checks, use a C/C++20 toolchain:
+Run `npm run test:unit` and `npm run typecheck` in `web/`. For native checks with a C/C++20 toolchain:
 
 ```sh
 python3 tools/model.py --fetch
@@ -29,8 +66,10 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-## Attribution
+## Limitations
 
-- [karpathy/llama2.c](https://github.com/karpathy/llama2.c/tree/350e04fe35433e6d2941dce5a1f53308f87058eb): vendored code and its original [MIT license](third_party/llama2.c/LICENSE).
-- [karpathy/tinyllamas](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K): Stories260K and tok512, pinned to a revision in `tools/model.py` and downloaded separately.
-- Original GlassCortex code is available under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for other components and browser distribution licenses.
+Stories260K is a small model trained on English stories, not a general-purpose language model. Results depend on tokenization and selected positions, and numeric values are subject to floating-point precision. Computing sensitivity can take time. A WebGL-capable browser is needed for the 3D view.
+
+## Credits and License
+
+The inference engine incorporates [karpathy/llama2.c](https://github.com/karpathy/llama2.c/tree/350e04fe35433e6d2941dce5a1f53308f87058eb); the model and tokenizer come from [karpathy/tinyllamas](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K). GlassCortex is released under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for component and distribution licenses.

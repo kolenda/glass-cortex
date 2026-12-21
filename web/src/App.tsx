@@ -51,6 +51,7 @@ import { SENS_FLOATS } from "./sensitivity";
 import { explorerViewCamera } from "./scene/explorerZoom";
 import type { ExplorerDetailPath } from "./scene/explorerNavTypes";
 import { globalStages, matrixOpenTarget, operationAddress, tensorPath, weightFor } from "./scene/navigationModel";
+import { hasLinearMatrixOperands } from "./scene/matrixLinks";
 import { traceAddress } from "./scene/navigationModel";
 import { activationSlice } from "./inspection/tensorResolver";
 import { componentActivationAt } from "./inspection/liveMeasures";
@@ -1700,7 +1701,7 @@ export function App() {
               ) : null}
               {viewMode === "explorer" || explorerSelected?.stage != null ? (
               <>
-              {explorerDetail?.mode === "matrix" ? (
+              {hasLinearMatrixOperands(explorerDetail) ? (
                 <label className="gc-inspector-meta">
                   Connections
                   <select

@@ -45,6 +45,7 @@ type Props = {
   ownerId?: string;
   onPickCell?: (r: number, c: number, flatIndex: number) => void;
   matrixSource?: "weight" | "activation";
+  showOperands: boolean;
   inputM?: number;
   outputM?: number;
   visibleCols?: number | null;
@@ -116,6 +117,7 @@ export function TensorField({
   ownerId = "",
   onPickCell,
   matrixSource = "weight",
+  showOperands,
   inputM,
   outputM,
   visibleCols = null,
@@ -169,6 +171,21 @@ export function TensorField({
   const picked = pickedFlat != null && pickedFlat >= 0 ? pickedFlat : null;
   const pickedRow = picked != null ? Math.floor(picked / cols) : null;
   const pickedCol = picked != null ? picked % cols : null;
+  const selectionOutline = useMemo(() => {
+    if (pickedRow == null || pickedCol == null || pickedRow >= rows || pickedCol >= cols) return null;
+    const x = center[0] + ((pickedCol + 0.5) / gridCols - 0.5) * extent.width;
+    const y = center[1] + (0.5 - (pickedRow + 0.5) / rows) * extent.height;
+    const halfWidth = extent.width / gridCols * 0.48;
+    const halfHeight = extent.height / rows * 0.48;
+    const z = center[2] + 0.0451;
+    return [
+      [x - halfWidth, y - halfHeight, z],
+      [x + halfWidth, y - halfHeight, z],
+      [x + halfWidth, y + halfHeight, z],
+      [x - halfWidth, y + halfHeight, z],
+      [x - halfWidth, y - halfHeight, z],
+    ] as [number, number, number][];
+  }, [pickedRow, pickedCol, rows, cols, gridCols, center[0], center[1], center[2], extent.width, extent.height]);
 
   const stripX = useMemo(() => {
     const n = matrixSource === "weight" ? cols : liveCols;
@@ -555,34 +572,40 @@ export function TensorField({
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
-      {overlay === "temporal" && temporalAvailable && [outlineX, outlineY].map((ref, i) => (
+      {selectionOutline && (
+        <group name="matrix-selection-outline">
+          <Line points={selectionOutline} color="#101827" lineWidth={5} depthTest={false} renderOrder={9} raycast={() => {}} />
+          <Line points={selectionOutline} color="#ffffff" lineWidth={2.5} depthTest={false} renderOrder={10} raycast={() => {}} />
+        </group>
+      )}
+      {showOperands && overlay === "temporal" && temporalAvailable && [outlineX, outlineY].map((ref, i) => (
         <instancedMesh key={i} ref={ref} args={[undefined, undefined, 512]} raycast={() => {}} frustumCulled={false} renderOrder={7}>
           <boxGeometry args={[1, 1, 1]} />
           <meshBasicMaterial side={BackSide} toneMapped={false} fog={false} />
         </instancedMesh>
       ))}
-      <instancedMesh ref={glowInRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={5}>
+      <instancedMesh visible={showOperands} ref={glowInRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={5}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} transparent opacity={0.35} />
       </instancedMesh>
-      <instancedMesh ref={glowOutRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={5}>
+      <instancedMesh visible={showOperands} ref={glowOutRef} args={[undefined, undefined, 512]} frustumCulled={false} renderOrder={5}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} transparent opacity={0.35} />
       </instancedMesh>
-      <instancedMesh ref={inRef} args={[undefined, undefined, 512]} onClick={onInClick} frustumCulled={false} renderOrder={6}>
+      <instancedMesh visible={showOperands} ref={inRef} args={[undefined, undefined, 512]} onClick={showOperands ? onInClick : undefined} frustumCulled={false} renderOrder={6}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
-      <instancedMesh ref={outRef} args={[undefined, undefined, 512]} onClick={onOutClick} frustumCulled={false} renderOrder={6}>
+      <instancedMesh visible={showOperands} ref={outRef} args={[undefined, undefined, 512]} onClick={showOperands ? onOutClick : undefined} frustumCulled={false} renderOrder={6}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial toneMapped={false} fog={false} />
       </instancedMesh>
-      {linkGeometry ? (
+      {showOperands && linkGeometry ? (
         <lineSegments geometry={linkGeometry} frustumCulled={false} renderOrder={7}>
           <lineBasicMaterial vertexColors transparent opacity={0.9} />
         </lineSegments>
       ) : null}
-      {linkMode === "selected" && link ? (
+      {showOperands && linkMode === "selected" && link ? (
         <Line
           points={link}
           color={selectedC != null && selectedC < 0 ? "#fbbf24" : "#2dd4bf"}
@@ -591,20 +614,20 @@ export function TensorField({
           opacity={0.95}
         />
       ) : null}
-      <Text position={[center[0], inputY - 0.22, center[2]]} fontSize={0.15} color="#e8eef6" anchorX="center">
+      {showOperands && <Text position={[center[0], inputY - 0.22, center[2]]} fontSize={0.15} color="#e8eef6" anchorX="center">
         {`Input [${cols}]`}
-      </Text>
+      </Text>}
       <Text position={[center[0], center[1] + extent.height / 2 + 0.22, center[2]]} fontSize={0.17} color="#f8fafc" anchorX="center">
         {matrixSource === "weight" ? `Weights ${rows}×${cols}` : `Tensor ${rows}×${liveCols}`}
       </Text>
-      <Text
+      {showOperands && <Text
         position={[outputX, inputY - 0.22, center[2]]}
         fontSize={0.15}
         color="#e8eef6"
         anchorX="left"
       >
         {`Output [${rows}]`}
-      </Text>
+      </Text>}
       {overlay === "temporal" && !temporalAvailable ? (
         <Text position={[center[0], inputY - 0.42, center[2]]} fontSize={0.13} color="#fbbf24" anchorX="center">
           Δt N/A

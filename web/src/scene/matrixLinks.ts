@@ -18,3 +18,12 @@ export function matrixLinkCount(
   }
   return rows * cols;
 }
+import type { ExplorerDetailPath } from "./explorerNavTypes";
+
+/** Only linear weight matrices have column inputs and row outputs. */
+export function hasLinearMatrixOperands(detail: ExplorerDetailPath | null | undefined): boolean {
+  if (detail?.mode !== "matrix" || detail.matrixSource !== "weight" || !detail.tensor) return false;
+  const { layer, stage } = detail.tensor;
+  if (detail.ownerId === "output/projection") return layer === -1 && stage === 19;
+  return layer >= 0 && detail.ownerId === `block/${layer}/${stage}` && [2, 3, 4, 10, 13, 14, 16].includes(stage);
+}
