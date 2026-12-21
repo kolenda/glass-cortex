@@ -1,3 +1,4 @@
+import { assetBaseUrl } from "../assetUrl.ts";
 /**
  * GC.4.3R3 — production inference.worker embind audit (Compare, capture, KV/weights via ops, FD).
  * R3.2: embind ledger balance when instrumentation is patched into the worker module.
@@ -82,7 +83,7 @@ async function runAudit() {
   const cycles: unknown[] = [];
   const ledger: { points: { name: string; snap: LedgerSnap }[] } = { points: [] };
 
-  worker.postMessage({ type: "init" });
+  worker.postMessage({ type: "init", assetBase: assetBaseUrl() });
   await waitFor((d) => d.type === "ready");
 
   const probe = await ledgerSnap();

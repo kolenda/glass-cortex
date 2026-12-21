@@ -30,7 +30,11 @@ function tileStats(
     }
   }
   const s = stats1d(buf);
-  if (!s) return null;
+  if (!s) {
+    // An unavailable cell keeps its address and missing color. Shape padding has no cell.
+    if (r0 * cols + c0 >= values.length) return null;
+    return { count: 0, min: NaN, max: NaN, mean: NaN, rms: NaN };
+  }
   return { count: buf.length, min: s.min, max: s.max, mean: s.mean, rms: s.rms };
 }
 

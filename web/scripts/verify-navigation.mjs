@@ -49,7 +49,7 @@ async function wheelToward(page, id, delta, predicate, steps = 45) {
 }
 
 async function main() {
-  mkdirSync(shotDir, { recursive: true });
+  if (process.env.GC_SHOTS === "1") mkdirSync(shotDir, { recursive: true });
   const browser = await chromium.launch({ args: ["--enable-webgl", "--use-gl=angle", "--ignore-gpu-blocklist"] });
   const page = await browser.newPage({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 });
   const url = new URL(base);
@@ -80,7 +80,17 @@ async function main() {
     await page.mouse.wheel(0, 140);
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   }
-  down.push(...await wheelToward(page, "cell/28/3", -180, (n) => n === 4, 60));
+  for (let i = 0; i < 8; i++) {
+    const cell = await subject(page, "cell/28/3");
+    await page.mouse.move(cell.x, cell.y);
+    await page.mouse.wheel(0, -180);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    if ((await level(page)) !== 3) throw new Error("zoom unexpectedly opened LOD4");
+  }
+  const cell = await subject(page, "cell/28/3");
+  await page.mouse.dblclick(cell.x, cell.y);
+  await page.waitForFunction(() => window.__gcNav?.level === 4, undefined, { timeout: 20_000 });
+  down.push(4);
   const term = await page.evaluate(() => window.__gcExplorerDetail);
   if (term?.mode !== "operation" || term.outputIndex !== 28 || term.termIndex !== 3) {
     throw new Error(`expected Wo[28] term 3, got ${JSON.stringify(term)}`);
@@ -107,7 +117,10 @@ async function main() {
   console.log("zoom path", down.join(">"), "back", up.join(">"));
 
   await page.click("text=Fibers");
-  await page.waitForFunction(() => window.__gcNav?.level === 1);
+  await page.waitForFunction(() => window.__gcViewMode === "fibers");
+  if (await page.locator("canvas").count() !== 1) throw new Error("Fibers canvas missing");
+  await page.click("text=Explorer");
+  await page.waitForFunction(() => window.__gcNav?.level === 1 && !window.__gcNav.transition);
   const panel = await subject(page, "panel/1");
   await page.mouse.move(panel.x, panel.y);
   await page.mouse.dblclick(panel.x, panel.y);

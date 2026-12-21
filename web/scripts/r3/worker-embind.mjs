@@ -62,9 +62,11 @@ if (pageErrors.length) {
   failed = true;
 }
 
-const outDir = fileURLToPath(new URL("../../../.gc/R/R3.2", import.meta.url));
-mkdirSync(outDir, { recursive: true });
-writeFileSync(fileURLToPath(new URL("../../../.gc/R/R3.2/green-worker-embind.json", import.meta.url)), `${JSON.stringify(report, null, 2)}\n`);
+if (process.env.GC_NO_REPORT !== "1") {
+  const outDir = fileURLToPath(new URL("../../../.gc/R/R3.2", import.meta.url));
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(fileURLToPath(new URL("../../../.gc/R/R3.2/green-worker-embind.json", import.meta.url)), `${JSON.stringify(report, null, 2)}\n`);
+}
 
 if (failed) process.exit(1);
 console.log("worker-embind PASS");

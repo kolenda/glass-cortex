@@ -1,5 +1,5 @@
 import { useFrame, type ThreeEvent } from "@react-three/fiber";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AdditiveBlending,
   Color,
@@ -52,12 +52,16 @@ export function ComponentField({
   onSelect,
   renderOrder = 0,
   muted = false,
+  hoverEnabled = true,
 }: {
   components: ComponentVisual[];
   onSelect: (sel: SceneSelection) => void;
   renderOrder?: number;
   muted?: boolean;
+  hoverEnabled?: boolean;
 }) {
+  const [hover, setHover] = useState<SceneSelection>(null);
+  useEffect(() => { if (!hoverEnabled) setHover(null); }, [hoverEnabled]);
   const coreRef = useRef<InstancedMesh>(null);
   const glowRef = useRef<InstancedMesh>(null);
   const layoutRef = useRef<string>("");
@@ -96,30 +100,27 @@ export function ComponentField({
       let r = n.radius;
       if (c.role === "selected") r = n.selectedSize;
       else if (c.role === "incoming" || c.role === "outgoing") r = n.radius * 1.25;
+      if (hoverEnabled && hover?.layer === c.layer && hover.dim === c.dim) r *= 1.35;
       const glowS = r * n.haloRadius;
       col.multiplyScalar(c.role === "selected" ? n.selectedBright : n.emissive);
       if (inactive) col.multiplyScalar(n.inactiveOpacity);
       if (muted) col.multiplyScalar(0.12);
-      if (rewriteLayout) {
-        _pos.set(c.position[0], c.position[1], c.position[2]);
-        _scale.set(r, r, r);
-        _mat.compose(_pos, _q, _scale);
-        core.setMatrixAt(k, _mat);
-        _scale.set(glowS, glowS, glowS);
-        _mat.compose(_pos, _q, _scale);
-        glow.setMatrixAt(k, _mat);
-      }
+      _pos.set(c.position[0], c.position[1], c.position[2]);
+      _scale.set(r, r, r);
+      _mat.compose(_pos, _q, _scale);
+      core.setMatrixAt(k, _mat);
+      _scale.set(glowS, glowS, glowS);
+      _mat.compose(_pos, _q, _scale);
+      glow.setMatrixAt(k, _mat);
       core.setColorAt(k, col);
       const gc = col.clone().multiplyScalar(n.haloIntensity);
       glow.setColorAt(k, gc);
     }
-    if (rewriteLayout) {
-      core.instanceMatrix.needsUpdate = true;
-      glow.instanceMatrix.needsUpdate = true;
-    }
+    core.instanceMatrix.needsUpdate = true;
+    glow.instanceMatrix.needsUpdate = true;
     if (core.instanceColor) core.instanceColor.needsUpdate = true;
     if (glow.instanceColor) glow.instanceColor.needsUpdate = true;
-  }, [components, muted]);
+  }, [components, muted, hover, hoverEnabled]);
 
   useFrame(() => {
     const n = getRenderSettings().nodes;
@@ -149,6 +150,15 @@ export function ComponentField({
         ref={coreRef}
         args={[coreGeo, coreMat, capacity]}
         onClick={handleClick}
+        onPointerMove={(ev) => {
+          const hit = hoverEnabled && ev.instanceId != null ? components[ev.instanceId] : null;
+          setHover((previous) => {
+            if (!hit) return previous === null ? previous : null;
+            if (previous?.layer === hit.layer && previous.dim === hit.dim) return previous;
+            return { layer: hit.layer, dim: hit.dim };
+          });
+        }}
+        onPointerOut={() => setHover(null)}
         frustumCulled={false}
         renderOrder={renderOrder}
       />

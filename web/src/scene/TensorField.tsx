@@ -1,3 +1,4 @@
+import { matrixHex, matrixIntensity, type MatrixScale } from "../inspection/matrixDisplay";
 import { Line, Text } from "@react-three/drei";
 import { BufferGeometry, Float32BufferAttribute } from "three";
 import { matrixLinkCount, type MatrixLinkMode } from "./matrixLinks";
@@ -26,7 +27,8 @@ import {
 type Props = {
   position: [number, number, number];
   values: Float32Array;
-  valuesB?: Float32Array | null;
+  display: Float32Array;
+  scale: MatrixScale;
   mode: "A" | "B" | "diff";
   rows: number;
   cols: number;
@@ -43,7 +45,6 @@ type Props = {
   ownerId?: string;
   onPickCell?: (r: number, c: number, flatIndex: number) => void;
   matrixSource?: "weight" | "activation";
-  weightM?: number;
   inputM?: number;
   outputM?: number;
   visibleCols?: number | null;
@@ -97,7 +98,8 @@ function mixSide(
 export function TensorField({
   position,
   values,
-  valuesB,
+  display,
+  scale,
   mode,
   rows,
   cols,
@@ -114,7 +116,6 @@ export function TensorField({
   ownerId = "",
   onPickCell,
   matrixSource = "weight",
-  weightM,
   inputM,
   outputM,
   visibleCols = null,
@@ -133,9 +134,9 @@ export function TensorField({
   const { camera, size, gl } = useThree();
   const [spanPx, setSpanPx] = useState(520);
   const attention = ownerStage === 7 || ownerStage === 8;
-  const gridCols = attention ? Math.max(cols, ATTENTION_CAPACITY) : cols;
+  const gridCols = cols;
   const liveCols = visibleCols ?? (attention ? Math.min(cols, ATTENTION_CAPACITY) : cols);
-  const layoutKey = `${rows}x${gridCols}:${matrixSource}`;
+
   const layoutRef = useRef("");
   const animRef = useRef({
     t0: 0,
@@ -149,16 +150,6 @@ export function TensorField({
     mix: 1,
   });
 
-  const display = useMemo(() => {
-    if (matrixSource === "weight") return values;
-    if (mode === "diff" && valuesB && valuesB.length === values.length) {
-      const d = new Float32Array(values.length);
-      for (let i = 0; i < d.length; i++) d[i] = valuesB[i] - values[i];
-      return d;
-    }
-    return mode === "B" && valuesB ? valuesB : values;
-  }, [values, valuesB, mode, matrixSource, overlay]);
-
   const extent = matrixExtent(rows, gridCols);
   const centerY = detailCenterY(position[1], extent.height);
   const center: [number, number, number] = [position[0], centerY, position[2]];
@@ -168,7 +159,10 @@ export function TensorField({
     return capTiles(display, rows, gridCols, tilesForViewport(display, rows, gridCols, gridW, gridH, 8));
   }, [display, rows, gridCols, spanPx, extent.width, extent.height]);
 
-  const wM = weightM ?? scaleM("weight").M;
+  const layoutKey = `${rows}x${cols}:${center.join(",")}:${tiles.length}:${pickedFlat}`;
+  const inputY = centerY - extent.height / 2 - MATRIX_GAP;
+  const outputX = center[0] + extent.width / 2 + MATRIX_GAP;
+  const wM = scale.M;
   const xM = inputM ?? scaleM("stageRms", 9).M;
   const yM = outputM ?? scaleM("stageRms", 10).M;
   const cM = scaleM("contrib").M;
@@ -202,8 +196,8 @@ export function TensorField({
     const sampleCol = Math.min(Math.max(liveCols, 1) - 1, 3);
     const sampleRow = Math.min(rows - 1, 28);
     const sy = center[1] + (0.5 - (sampleRow + 0.5) / rows) * extent.height;
-    const sz = center[2] + ((sampleCol + 0.5) / gridCols - 0.5) * extent.width;
-    const ndc = new Vector3(center[0], sy, sz).project(camera);
+    const sx = center[0] + ((sampleCol + 0.5) / gridCols - 0.5) * extent.width;
+    const ndc = new Vector3(sx, sy, center[2]).project(camera);
     detailViewProbe.mode = "matrix";
     detailViewProbe.rows = rows;
     detailViewProbe.cols = cols;
@@ -219,8 +213,8 @@ export function TensorField({
     const mix = anim.duration > 0 ? Math.min(1, (now - anim.t0) / anim.duration) : 1;
     anim.mix = mix;
     if (!gpuUploadFrozen()) {
-      paintStrip(inRef.current, glowInRef.current, stripX, "z", center[0] - MATRIX_GAP, xM, anim.fromX, anim.toX, anim.signX, mix, pickedCol);
-      paintStrip(outRef.current, glowOutRef.current, stripY, "y", center[0] + MATRIX_GAP, yM, anim.fromY, anim.toY, anim.signY, mix, pickedRow);
+      paintStrip(inRef.current, glowInRef.current, stripX, "x", xM, anim.fromX, anim.toX, anim.signX, mix, pickedCol);
+      paintStrip(outRef.current, glowOutRef.current, stripY, "y", yM, anim.fromY, anim.toY, anim.signY, mix, pickedRow);
     }
     publishAfterDraw(meshRef.current, sampleRow, sampleCol, wM, xM, yM, cM, mix);
     gl.domElement.dataset.gcFrameId = frameId != null ? String(frameId) : "";
@@ -242,7 +236,7 @@ export function TensorField({
       const lh = (t.r1 - t.r0) * ch * 0.9;
       const lw = (t.c1 - t.c0) * cw * 0.9;
       const y = center[1] + (0.5 - rr / rows) * extent.height;
-      const z = center[2] + (cc / gridCols - 0.5) * extent.width;
+      const x = center[0] + (cc / gridCols - 0.5) * extent.width;
       const hot =
         pickedRow != null &&
         pickedCol != null &&
@@ -251,18 +245,13 @@ export function TensorField({
         pickedCol >= t.c0 &&
         pickedCol < t.c1;
       if (rewrite || mesh.userData.gcLayout !== layoutKey) {
-        _p.set(center[0], y, z);
-        _s.set(hot ? 0.09 : 0.05, lh, lw);
+        _p.set(x, y, center[2]);
+        _s.set(lw, lh, hot ? 0.09 : 0.05);
         _mat.compose(_p, _q, _s);
         mesh.setMatrixAt(i, _mat);
       }
       if (!gpuUploadFrozen()) {
-        if (masked || !Number.isFinite(t.mean)) {
-          _c.setRGB(0.28, 0.3, 0.34);
-        } else {
-          const M = matrixSource === "weight" ? wM : mode === "diff" || overlay === "temporal" ? yM : yM;
-          paintSigned(t.mean, M, scaleIntensity(t.mean, M), hot);
-        }
+        _c.setHex(matrixHex(masked ? NaN : t.mean, scale));
         mesh.setColorAt(i, _c);
       }
     }
@@ -271,7 +260,7 @@ export function TensorField({
     mesh.userData.gcValues = display;
     if (rewrite) mesh.instanceMatrix.needsUpdate = true;
     if (!gpuUploadFrozen() && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  }, [tiles, center, extent, gridCols, rows, wM, yM, pickedRow, pickedCol, layoutKey, attention, liveCols, matrixSource, mode, overlay, display, frameId]);
+  }, [tiles, center, extent, gridCols, rows, scale, pickedRow, pickedCol, layoutKey, attention, liveCols, matrixSource, mode, overlay, display, frameId]);
 
   useLayoutEffect(() => {
     const anim = animRef.current;
@@ -302,7 +291,7 @@ export function TensorField({
     if (!onPickCell) return;
     const p = e.object.parent!.worldToLocal(e.point.clone());
     const r = Math.floor((0.5 - (p.y - center[1]) / extent.height) * rows);
-    const c = Math.floor((0.5 + (p.z - center[2]) / extent.width) * gridCols);
+    const c = Math.floor((0.5 + (p.x - center[0]) / extent.width) * gridCols);
     if (r >= 0 && c >= 0 && r < rows && c < cols && r * cols + c < Math.max(values.length, rows * cols)) onPickCell(r, c, r * cols + c);
   };
   const onOutClick = (e: ThreeEvent<MouseEvent>) => {
@@ -348,12 +337,12 @@ export function TensorField({
     };
     for (const [r, c] of linkPairs) {
       const y = center[1] + (0.5 - (r + 0.5) / rows) * extent.height;
-      const zIn = center[2] + ((c + 0.5) / gridCols - 0.5) * extent.width;
-      const zOut = center[2] + extent.width / 2 + 0.42;
-      put(center[0] - MATRIX_GAP, center[1], zIn);
-      put(center[0], y, zIn);
-      put(center[0], y, zIn);
-      put(center[0] + MATRIX_GAP, y, zOut);
+      const xIn = center[0] + ((c + 0.5) / gridCols - 0.5) * extent.width;
+      const z = center[2] + 0.06;
+      put(xIn, inputY, z);
+      put(xIn, y, z);
+      put(xIn, y, z);
+      put(outputX, y, z);
     }
     const geo = new BufferGeometry();
     geo.setAttribute("position", new Float32BufferAttribute(pos, 3));
@@ -393,12 +382,12 @@ export function TensorField({
   const link = useMemo(() => {
     if (pickedRow == null || pickedCol == null) return null;
     const y = center[1] + (0.5 - (pickedRow + 0.5) / rows) * extent.height;
-    const zIn = center[2] + ((pickedCol + 0.5) / gridCols - 0.5) * extent.width;
-    const zOut = center[2] + extent.width / 2 + 0.42;
+    const xIn = center[0] + ((pickedCol + 0.5) / gridCols - 0.5) * extent.width;
+    const z = center[2] + 0.06;
     return [
-      [center[0] - MATRIX_GAP, center[1], zIn],
-      [center[0], y, zIn],
-      [center[0] + MATRIX_GAP, y, zOut],
+      [xIn, inputY, z],
+      [xIn, y, z],
+      [outputX, y, z],
     ] as [number, number, number][];
   }, [pickedRow, pickedCol, center, rows, gridCols, extent]);
 
@@ -424,8 +413,7 @@ export function TensorField({
     mesh: InstancedMesh | null,
     glow: InstancedMesh | null,
     data: Float32Array,
-    along: "z" | "y",
-    x: number,
+    along: "x" | "y",
     span: number,
     from: Float32Array,
     to: Float32Array,
@@ -434,24 +422,24 @@ export function TensorField({
     hotIndex: number | null,
   ) {
     if (!mesh) return;
-    const n = Math.min(data.length, along === "z" ? cols : rows);
+    const n = Math.min(data.length, along === "x" ? cols : rows);
     mesh.count = n;
     if (glow) glow.count = n;
-    const outline = along === "z" ? outlineX.current : outlineY.current;
-    const parent = along === "z" ? parentInput : parentOutput;
+    const outline = along === "x" ? outlineX.current : outlineY.current;
+    const parent = along === "x" ? parentInput : parentOutput;
     if (outline) outline.count = 0;
-    const step = along === "z" ? extent.width / gridCols : extent.height / rows;
+    const step = along === "x" ? extent.width / gridCols : extent.height / rows;
     const rewrite = layoutRef.current === layoutKey;
     for (let i = 0; i < n; i++) {
-      const y = along === "y" ? center[1] + (0.5 - (i + 0.5) / rows) * extent.height : center[1];
-      const z = along === "z" ? center[2] + ((i + 0.5) / gridCols - 0.5) * extent.width : center[2] + extent.width / 2 + 0.42;
+      const y = along === "y" ? center[1] + (0.5 - (i + 0.5) / rows) * extent.height : inputY;
+      const x = along === "x" ? center[0] + ((i + 0.5) / gridCols - 0.5) * extent.width : outputX;
       const hot = hotIndex === i;
-      const masked = attention && along === "z" && i >= liveCols;
+      const masked = attention && along === "x" && i >= liveCols;
       if (rewrite) {
-        _p.set(x, y, z);
+        _p.set(x, y, center[2]);
         const sy = along === "y" ? step * (hot ? 1.35 : 0.82) : hot ? 0.28 : 0.12;
-        const sz = along === "z" ? step * (hot ? 1.35 : 0.82) : hot ? 0.28 : 0.12;
-        _s.set(hot ? 0.16 : 0.07, sy, sz);
+        const sx = along === "x" ? step * (hot ? 1.35 : 0.82) : hot ? 0.28 : 0.12;
+        _s.set(sx, sy, hot ? 0.16 : 0.07);
         _mat.compose(_p, _q, _s);
         mesh.setMatrixAt(i, _mat);
         if (outline && parent && !masked && Number.isFinite(data[i] - parent[i])) {
@@ -461,7 +449,7 @@ export function TensorField({
           outline.setColorAt(outline.count++, _c.set(delta < 0 ? "#fbbf24" : "#2dd4bf"));
         }
         if (glow) {
-          _s.set(hot ? 0.22 : 0.12, sy * 1.4, sz * 1.4);
+          _s.set(sx * 1.4, sy * 1.4, hot ? 0.22 : 0.12);
           _mat.compose(_p, _q, _s);
           glow.setMatrixAt(i, _mat);
         }
@@ -508,7 +496,7 @@ export function TensorField({
     const uploadedY = outRef.current?.userData.gcStrip as Float32Array | undefined;
     if (!uploadedX || !uploadedY) return;
     const uploadedFrame = (mesh?.userData.gcFrameId as number | null | undefined) ?? frameId;
-    const wVal = values[sampleRow * cols + sampleCol] ?? null;
+    const wVal = display[sampleRow * cols + sampleCol] ?? null;
     const xVal = Number.isFinite(uploadedX[sampleCol]) ? uploadedX[sampleCol] : null;
     const yVal = Number.isFinite(uploadedY[sampleRow]) ? uploadedY[sampleRow] : null;
     publishLod34Probe({
@@ -520,7 +508,7 @@ export function TensorField({
       c: selectedC,
       prefix: null,
       result: yVal,
-      weightIntensity: wVal == null ? null : scaleIntensity(wVal, Mw),
+      weightIntensity: wVal == null ? null : matrixIntensity(wVal, scale),
       xIntensity: xVal == null ? null : scaleIntensity(xVal, Mx),
       yIntensity: yVal == null ? null : scaleIntensity(yVal, My),
       cIntensity: selectedC == null ? null : scaleIntensity(selectedC, Mc),
@@ -543,7 +531,6 @@ export function TensorField({
       <mesh
         name="nav-pick-surface"
         position={center}
-        rotation={[0, Math.PI / 2, 0]}
         onClick={onMatrixClick}
         userData={{
           gcNav: {
@@ -604,22 +591,22 @@ export function TensorField({
           opacity={0.95}
         />
       ) : null}
-      <Text position={[center[0] - MATRIX_GAP, center[1] - extent.height / 2 - 0.22, center[2]]} fontSize={0.15} color="#e8eef6" anchorX="center">
+      <Text position={[center[0], inputY - 0.22, center[2]]} fontSize={0.15} color="#e8eef6" anchorX="center">
         {`Input [${cols}]`}
       </Text>
       <Text position={[center[0], center[1] + extent.height / 2 + 0.22, center[2]]} fontSize={0.17} color="#f8fafc" anchorX="center">
         {matrixSource === "weight" ? `Weights ${rows}×${cols}` : `Tensor ${rows}×${liveCols}`}
       </Text>
       <Text
-        position={[center[0] + MATRIX_GAP, center[1] - extent.height / 2 - 0.22, center[2] + extent.width / 2 + 0.42]}
+        position={[outputX, inputY - 0.22, center[2]]}
         fontSize={0.15}
         color="#e8eef6"
-        anchorX="center"
+        anchorX="left"
       >
         {`Output [${rows}]`}
       </Text>
       {overlay === "temporal" && !temporalAvailable ? (
-        <Text position={[center[0], center[1] - extent.height / 2 - 0.42, center[2]]} fontSize={0.13} color="#fbbf24" anchorX="center">
+        <Text position={[center[0], inputY - 0.42, center[2]]} fontSize={0.13} color="#fbbf24" anchorX="center">
           Δt N/A
         </Text>
       ) : null}

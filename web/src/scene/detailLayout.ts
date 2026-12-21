@@ -24,9 +24,9 @@ let detailRevision = 0;
 const TILE_HALF: [number, number, number] = [0.55, 0.42, 0.04];
 const PORT_HALF: [number, number, number] = [0.14, 0.12, 0.08];
 
-/** Longer side of a YZ matrix, in world units. Rows run along Y, columns along Z. */
+/** Longer side of a XY matrix, in world units. Rows run along Y, columns along X. */
 export const MATRIX_LONG = 5.6;
-export const MATRIX_GAP = 0.85;
+export const MATRIX_GAP = 0.32;
 
 export function matrixExtent(rows: number, cols: number): { height: number; width: number } {
   const r = Math.max(1, rows);
@@ -50,11 +50,9 @@ export function detailFocusAabb(
   if (mode === "matrix") {
     const { height, width } = matrixExtent(rows, cols);
     const y = detailCenterY(anchor.y, height);
-    const halfZ = width / 2 + 0.35;
-    const halfY = height / 2 + 0.28;
     return {
-      min: new Vector3(anchor.x - MATRIX_GAP - 0.35, y - halfY, anchor.z - halfZ),
-      max: new Vector3(anchor.x + MATRIX_GAP + 0.55, y + halfY, anchor.z + halfZ),
+      min: new Vector3(anchor.x - width / 2, y - height / 2, anchor.z),
+      max: new Vector3(anchor.x + width / 2, y + height / 2, anchor.z),
     };
   }
   const n = Math.max(rows, cols, 8);

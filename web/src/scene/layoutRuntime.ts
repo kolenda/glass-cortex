@@ -28,7 +28,7 @@ export function dimWorld(layer: number, dim: number): Vector3 {
   const panels = getRenderSettings().panels;
   const { row, col } = gridPos(dim);
   const lx = (col - 3.5) * (panels.width / 8);
-  const ly = (row - 3.5) * (panels.height / 8);
+  const ly = (3.5 - row) * (panels.height / 8);
   return localToWorld(layer, new Vector3(lx, ly, 0));
 }
 

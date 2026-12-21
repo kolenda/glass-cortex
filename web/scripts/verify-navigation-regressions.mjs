@@ -54,6 +54,15 @@ try{
     const name="block/0/"+stage;
     await page.mouse.dblclick(...await aim(name));await idle(3);
     const c=await page.locator("canvas").boundingBox();
+    const {rows,cols}=await page.evaluate(()=>window.__gcExplorerDetail);
+    const first=await aim("cell/0/0"),last=await aim("cell/"+(rows-1)+"/"+(cols-1));
+    const fill=Math.max((last[0]-first[0])*cols/(cols-1)/c.width,(last[1]-first[1])*rows/(rows-1)/c.height);
+    assert(fill>=.60&&fill<=.75,name+" fill "+fill);
+    const camera=await page.evaluate(()=>window.__gcCamera());
+    await page.mouse.click(...last);
+    await page.getByTestId("address").getByText("["+(rows-1)+", "+(cols-1)+"]",{exact:false}).first().waitFor({timeout:5000});
+    assert.deepEqual(await page.evaluate(()=>window.__gcCamera()),camera);
+    console.log(name,rows,cols,"fill",fill,"last cell selected");
     if(index)await page.mouse.move(c.x+12,c.y+12);else await aim("matrix-center");
     let i=0;
     for(;i<6&&(await read()).level===3;i++){

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { Box3, Vector3, Plane, Raycaster, Vector2, type PerspectiveCamera } from "three";
 import { buildModelGraph, nodeById } from "../inspection/modelGraph";
-import { buildExplorerLayout, shiftedPanelX } from "./explorerLayout3d";
+import { buildExplorerLayout } from "./explorerLayout3d";
 import { panelOrigin } from "./layoutRuntime";
 import { detailCenterY, matrixExtent } from "./detailLayout";
 import type { ExplorerDetailPath } from "./explorerNavTypes";
@@ -44,7 +44,7 @@ function cell(hit:Hit){
   if(!center||!width||!height||!rows||!cols)return null;
   const p=hit.object.parent!.worldToLocal(hit.point.clone());
   const row=Math.floor((.5-(p.y-center[1])/height)*rows);
-  const col=Math.floor((.5+(p.z-center[2])/width)*cols);
+  const col=Math.floor((.5+(p.x-center[0])/width)*cols);
   if(row<0||col<0||row>=rows||col>=cols||row*cols+col>=(hit.info.count??Infinity))return null;
   return {row,col,size:height/rows};
 }
@@ -56,7 +56,7 @@ export function NavigationRig(props:Props){
   const {lod,expandedLayer,detail,fitToken}=props;
   const level=detail?.mode==="operation"?4:detail?.mode==="matrix"?3:lod;
   const lastReset=useRef(props.resetToken);
-  const key=[props.resetToken,level,expandedLayer,detail?.ownerId,detail?.outputIndex,detail?.rows,detail?.tensor?.stage===7||detail?.tensor?.stage===8?512:detail?.cols,fitToken,renderSettingsStore.layoutRevision].join(":");
+  const key=[props.resetToken,level,expandedLayer,detail?.ownerId,detail?.rows,detail?.cols,fitToken,renderSettingsStore.layoutRevision].join(":");
   const layout=useMemo(()=>buildExplorerLayout(graph,{lod,expandedLayer,detail}),[key]);
   const motion=useMemo(()=>new CameraMotion(cam,ctl),[cam,ctl]);
   const live=useRef({...props,level,layout,key});
@@ -167,7 +167,8 @@ export function NavigationRig(props:Props){
         (st.contextQ<=navigation.exitRatio*motion.fitQ||st.approach>=1.55)){
         request({type:"up"},l===3&&live.current.expandedLayer==null?1:l-1,dy,st.id);return;
       }
-      if(dy<0&&navigation.mode==="Semantic"&&hit&&st.approach>=.12){
+      // LOD4 explains a value and must not open merely by zooming.
+      if(dy<0&&l<3&&navigation.mode==="Semantic"&&hit&&st.approach>=.12){
         const c=cell(hit);
         if(c){
           const a=project(cam,el,hit.point),b=project(cam,el,hit.point.clone().add(new Vector3(0,c.size,0)));
@@ -286,7 +287,7 @@ export function NavigationRig(props:Props){
       for(let L=0;L<5;L++){
         if(!motion.parts.has("panel/"+L))continue;
         const origin=panelOrigin(L);
-        origin.x=shiftedPanelX(L,layout.spacingX,{lod,expandedLayer});
+        origin.x+=layout.panelOffsets[L];
         subjects.push({id:"panel/"+L,...project(cam,el,motion.parts.get("panel/"+L)?.pos??origin)});
       }
       if(level===3&&layout.detailAnchor&&detail){
@@ -295,7 +296,7 @@ export function NavigationRig(props:Props){
         const [x,y,z]=layout.detailAnchor;
         const cy=detailCenterY(y,height);
         for(const [r,c] of [[Math.min(28,rows-1),Math.min(3,cols-1)],[0,0],[rows-1,cols-1]]){
-          subjects.push({id:"cell/"+r+"/"+c,...project(cam,el,new Vector3(x,cy+(.5-(r+.5)/rows)*height,z+((c+.5)/cols-.5)*width))});
+          subjects.push({id:"cell/"+r+"/"+c,...project(cam,el,new Vector3(x+((c+.5)/cols-.5)*width,cy+(.5-(r+.5)/rows)*height,z))});
         }
         subjects.push({id:"matrix-center",...project(cam,el,new Vector3(x,cy,z))});
       }

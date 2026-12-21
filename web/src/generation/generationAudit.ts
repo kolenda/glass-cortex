@@ -1,3 +1,4 @@
+import { assetUrl } from "../assetUrl.ts";
 /**
  * GC.4.1D — live worker audit. Runs in the browser harness.
  * Commands go through `new Worker` + postMessage. Oracle captures use a second WASM instance.
@@ -341,17 +342,17 @@ type WasmMod = Parameters<typeof createWasmGenEngine>[0] & {
 };
 
 async function loadPageWasm(): Promise<WasmMod> {
-  const scriptUrl = new URL("/wasm/glass-cortex.js?v=gc4.1-gen-v1", location.origin).href;
+  const scriptUrl = assetUrl("wasm/glass-cortex.js?v=gc4.1-gen-v1");
   const imported = await import(/* @vite-ignore */ scriptUrl);
   const create = (imported.default ?? imported.createGlassCortexModule) as (opts?: {
     locateFile?: (p: string) => string;
   }) => Promise<WasmMod>;
   const mod = await create({
-    locateFile: (p) => (p.endsWith(".wasm") ? new URL("/wasm/glass-cortex.wasm?v=gc4.1-gen-v1", location.origin).href : p),
+    locateFile: (p) => (p.endsWith(".wasm") ? assetUrl("wasm/glass-cortex.wasm?v=gc4.1-gen-v1") : p),
   });
   const [modelBuf, tokBuf] = await Promise.all([
-    fetch("/models/stories260K/stories260K.bin").then((r) => r.arrayBuffer()),
-    fetch("/models/stories260K/tok512.bin").then((r) => r.arrayBuffer()),
+    fetch(assetUrl("models/stories260K/stories260K.bin")).then((r) => r.arrayBuffer()),
+    fetch(assetUrl("models/stories260K/tok512.bin")).then((r) => r.arrayBuffer()),
   ]);
   const modelPtr = mod._malloc(modelBuf.byteLength);
   const tokPtr = mod._malloc(tokBuf.byteLength);

@@ -39,7 +39,11 @@ async function main() {
   await page.click("button.primary");
   await page.waitForFunction(() => window.__gcLast?.ok, undefined, { timeout: 120_000 });
   const compareMs = Date.now() - t0;
-
+  if (await page.evaluate(() => window.__gcLast?.sensitivityReady === true)) {
+    throw new Error("Compare unexpectedly computed sensitivity");
+  }
+  await page.waitForFunction(() => !!window.__gcInspection?.getSnapshot().displayed?.A?.source, undefined, { timeout: 120_000 });
+  await page.getByTestId("compute-sensitivity").click();
   await page.waitForFunction(
     () => window.__gcLast?.sensitivityReady === true,
     undefined,

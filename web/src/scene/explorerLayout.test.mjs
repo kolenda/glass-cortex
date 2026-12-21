@@ -242,3 +242,31 @@ test("detail matrix frames the matrix and hides the owner pick", () => {
   assert.ok(detailSpan < baseSpan * 0.55);
   assert.ok(!withDetail.picks.some((p) => p.id === "block/2/10"));
 });
+test("LOD3/4 keep each side of the expanded operation rigid and inside adjacent panels", () => {
+  const graph = buildModelGraph();
+  const nav = { lod: 2, expandedLayer: 2 };
+  const base = buildExplorerLayout(graph, nav);
+  const original = new Map(base.picks.map(p => [p.id, p.world]));
+  for (const [ownerId, [cx]] of original) {
+    for (const mode of ["matrix", "operation"]) {
+      const layout = buildExplorerLayout(graph, { ...nav, detail: { ownerId, mode, rows: 8, cols: 7 } });
+      const panel = i => panelOrigin(i).x + layout.panelOffsets[i];
+      assert.ok(Math.abs(layout.panelOffsets[0] - layout.panelOffsets[1]) < 1e-8);
+      assert.ok(Math.abs(layout.panelOffsets[4] - layout.panelOffsets[3]) < 1e-8);
+      const shifts = new Map();
+      for (const { id, world: [x, y, z] } of layout.picks) {
+        const [x0, y0, z0] = original.get(id);
+        const left = x0 <= cx;
+        assert.equal(x < cx, left);
+        assert.deepEqual([y, z], [y0, z0]);
+        assert.ok(panel(1) < x - SOLID_HALF.lod2[0] && x + SOLID_HALF.lod2[0] < panel(3), id);
+        if (!shifts.has(left)) shifts.set(left, x - x0);
+        assert.ok(Math.abs(x - x0 - shifts.get(left)) < 1e-8);
+      }
+      if (mode === "matrix") {
+        const { min, max } = layout.sceneBounds;
+        assert.ok(Math.abs((max.x - min.x) / (max.y - min.y) - 7 / 8) < 1e-8);
+      }
+    }
+  }
+});

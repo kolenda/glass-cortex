@@ -59,13 +59,10 @@ type ExplorerOverlay = {
   snapA: PositionSnapshot | null;
   snapB: PositionSnapshot | null;
   embeddingRow?:number;
-  inspectPositionA: number;
-  inspectPositionB: number;
+  matrix: import("../inspection/matrixDisplay").MatrixDisplay | null;
   matrixPickedFlat: number | null;
   onMatrixPick: (flatIndex: number) => void;
   onPickTerm?: (index: number) => void;
-  matrixWeightA: Float32Array | null;
-  matrixWeightB: Float32Array | null;
   matrixWeightShape: { rows: number; cols: number } | null;
   linkMode?: import("./matrixLinks").MatrixLinkMode;
   encoding?: "structure" | "activations" | "weights";
@@ -94,6 +91,10 @@ type Props = {
   fiberAnimate: boolean;
   cameraResetToken: number;
   onSemantic?: (cmd: SemanticCommand) => void;
+  encoding?: "structure" | "activations" | "weights";
+  snapA?: PositionSnapshot | null;
+  snapB?: PositionSnapshot | null;
+  deltaAvailable?: boolean;
 };
 
 function sensitivityFor(
@@ -205,8 +206,28 @@ function SceneContent(props: Props) {
 
   const components = useMemo(
     () =>
-      mapComponents(props.sideA, props.sideB, props.dataSide, props.selection, edges),
-    [props.sideA, props.sideB, props.dataSide, props.selection, edges, layoutRev],
+      mapComponents(props.sideA, props.sideB, props.dataSide, props.selection, edges, {
+        encoding: props.encoding ?? props.explorer?.encoding ?? "structure",
+        snapA: props.snapA ?? props.explorer?.snapA ?? null,
+        snapB: props.snapB ?? props.explorer?.snapB ?? null,
+        deltaAvailable: props.deltaAvailable ?? props.explorer?.deltaAvailable ?? false,
+      }),
+    [
+      props.sideA,
+      props.sideB,
+      props.dataSide,
+      props.selection,
+      edges,
+      layoutRev,
+      props.encoding,
+      props.snapA,
+      props.snapB,
+      props.deltaAvailable,
+      props.explorer?.encoding,
+      props.explorer?.snapA,
+      props.explorer?.snapB,
+      props.explorer?.deltaAvailable,
+    ],
   );
 
   return (
@@ -232,13 +253,10 @@ function SceneContent(props: Props) {
             operationTraceB={props.explorer.operationTraceB}
             snapA={props.explorer.snapA}
             snapB={props.explorer.snapB}
-            inspectPositionA={props.explorer.inspectPositionA}
-            inspectPositionB={props.explorer.inspectPositionB}
+            matrix={props.explorer.matrix}
             matrixPickedFlat={props.explorer.matrixPickedFlat}
             onMatrixPick={props.explorer.onMatrixPick}
             onPickTerm={props.explorer.onPickTerm}
-            matrixWeightA={props.explorer.matrixWeightA}
-            matrixWeightB={props.explorer.matrixWeightB}
             matrixWeightShape={props.explorer.matrixWeightShape}
             sensitivityFibers={
               !ortho &&
@@ -278,7 +296,7 @@ function SceneContent(props: Props) {
               }}
             />
           ) : null}
-          <ComponentField components={components} onSelect={props.onSelect} />
+          <ComponentField components={components} onSelect={props.onSelect} hoverEnabled={props.viewMode === "fibers"} />
           {props.selection ? (
             <SelectionRing layer={props.selection.layer} dim={props.selection.dim} />
           ) : null}

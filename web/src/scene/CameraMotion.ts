@@ -104,17 +104,22 @@ export class CameraMotion {
     const fitBox=focus??this.bounds;
     const dest=fitBox.getCenter(new Vector3());
     const copy=cam.clone();
-    frameSubjectPerspective(copy,cam.aspect,dest,aabbCorners(fitBox.min,fitBox.max),level===3?0.91:0.84);
+    frameSubjectPerspective(copy,cam.aspect,dest,aabbCorners(fitBox.min,fitBox.max),0.84);
     if(restore){
       copy.position.fromArray(restore.position);dest.fromArray(restore.target);copy.lookAt(dest);
+    }else if(level===3){
+      const size=fitBox.getSize(new Vector3());
+      const fill=0.68;
+      const distance=Math.max(size.x/cam.aspect,size.y)/(2*fill*Math.tan(copy.getEffectiveFOV()*Math.PI/360));
+      copy.position.copy(dest).addScaledVector(new Vector3(0,0,1),distance);
+      copy.lookAt(dest);
     }else if(!initial&&!reset){
-      // Preserve the current orbit unless a YZ matrix would be edge-on.
+      // Preserve the orbit unless the operation would be edge-on.
       const back=cam.position.clone().sub(ctl.target).normalize();
-      if(level===3&&Math.abs(back.x)<0.48)back.x=back.x<0?-0.68:0.68;
       if(level===4&&Math.abs(back.z)<0.45)back.z=back.z<0?-0.62:0.62;
       back.normalize();
       const right=new Vector3().crossVectors(cam.up,back).normalize(),up=new Vector3().crossVectors(back,right);
-      const slope=Math.tan(copy.getEffectiveFOV()*Math.PI/360)*(level===3?0.91:0.84);
+      const slope=Math.tan(copy.getEffectiveFOV()*Math.PI/360)*0.84;
       let dist=1;
       for(const p of aabbCorners(fitBox.min,fitBox.max)){
         p.sub(dest);

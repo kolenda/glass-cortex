@@ -16,6 +16,7 @@ type Props = {
   onCrumb?:(level:number)=>void;
   effectiveLod?: 0 | 1 | 2 | 3 | 4;
   onOpenMatrix?: () => void;
+  matrixOpenEnabled?: boolean;
   onOpenOperation?: () => void;
   onDifferences?: () => void;
   encoding?: "structure" | "activations" | "weights";
@@ -38,6 +39,7 @@ export function ExplorerGraph({
   onBack,onCrumb,
   effectiveLod,
   onOpenMatrix,
+  matrixOpenEnabled = true,
   onOpenOperation,
   onDifferences,
   encoding = "structure",
@@ -66,6 +68,7 @@ export function ExplorerGraph({
         expandedBlock={expandedBlock}
         setExpandedBlock={onExpandedBlockChange}
         onOpenMatrix={onOpenMatrix}
+        matrixOpenEnabled={matrixOpenEnabled}
         onOpenOperation={onOpenOperation}
         onDifferences={onDifferences}
         encoding={encoding}
@@ -106,6 +109,7 @@ function MotionBar({
   expandedBlock,
   setExpandedBlock,
   onOpenMatrix,
+  matrixOpenEnabled = true,
   onOpenOperation,
   onDifferences,
   encoding = "structure",
@@ -120,6 +124,7 @@ function MotionBar({
   expandedBlock: number | null;
   setExpandedBlock: (v: number | null) => void;
   onOpenMatrix?: () => void;
+  matrixOpenEnabled?: boolean;
   onOpenOperation?: () => void;
   onDifferences?: () => void;
   encoding?: "structure" | "activations" | "weights";
@@ -148,7 +153,14 @@ function MotionBar({
           LOD {l}
         </button>
       ))}
-      <button type="button" data-testid="explorer-lod-3" className={effectiveLod === 3 ? "active" : ""} onClick={() => onOpenMatrix?.()}>
+      <button
+        type="button"
+        data-testid="explorer-lod-3"
+        className={effectiveLod === 3 ? "active" : ""}
+        disabled={effectiveLod !== 3 && (!matrixOpenEnabled || !onOpenMatrix)}
+        title={effectiveLod !== 3 && !matrixOpenEnabled ? "Run Compare and select a stage first" : undefined}
+        onClick={() => onOpenMatrix?.()}
+      >
         LOD 3
       </button>
       <button type="button" data-testid="explorer-lod-4" className={effectiveLod === 4 ? "active" : ""} onClick={() => onOpenOperation?.()}>

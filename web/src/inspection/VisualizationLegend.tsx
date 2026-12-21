@@ -1,3 +1,4 @@
+import { matrixGradient, type MatrixScale } from "./matrixDisplay";
 import { useState } from "react";
 import { deltaLegendShort, temporalChangeLegendShort } from "./inspectFormat.ts";
 import { legendScaleFor } from "./scaleProfile.ts";
@@ -7,6 +8,7 @@ export type SceneEncoding = "structure" | "activations" | "weights";
 export type CompareOverlay = "none" | "temporal";
 
 type Props = {
+  matrixScale?: MatrixScale;
   encoding: SceneEncoding;
   dataSide: "A" | "B" | "diff";
   overlay: CompareOverlay;
@@ -17,6 +19,7 @@ type Props = {
 };
 
 export function VisualizationLegend({
+  matrixScale,
   encoding,
   dataSide,
   overlay,
@@ -35,16 +38,16 @@ export function VisualizationLegend({
     );
   }
 
-  const scale = legendScaleFor({ lod: lod ?? 1, encoding, dataSide });
-  const encodingLine =
+  const scale = matrixScale ? { ...matrixScale, fallback: false, transform: matrixScale.signed ? "|x|/M" : "x/M" } : legendScaleFor({ lod: lod ?? 1, encoding, dataSide });
+  const encodingLine = matrixScale ? matrixScale.quantity + " · linear" :
     encoding === "structure"
       ? "Structure · function colors only"
       : encoding === "weights"
         ? "Weights · fixed parameter scale"
         : "Activations · signed value intensity";
 
-  const sideLine =
-    overlay === "temporal"
+  const sideLine = matrixScale?.unit === "parameter" ? "Shared parameters" :
+    !matrixScale && overlay === "temporal"
       ? temporalChangeLegendShort()
       : dataSide === "diff"
         ? deltaAvailable
@@ -56,8 +59,8 @@ export function VisualizationLegend({
     overlay === "temporal" ? temporalChangeLegendShort() : "Overlay: compare sides (not step-to-step)";
 
   const lodBit = lod != null ? `LOD ${lod}` : null;
-  const stops = encoding === "structure" ? [] : legendStops(scale.M, scale.signed);
-  const gradient =
+  const stops = matrixScale && (!matrixScale.available || !matrixScale.M) ? [] : encoding === "structure" ? [] : legendStops(scale.M, scale.signed);
+  const gradient = matrixScale ? matrixGradient(matrixScale) :
     encoding === "structure"
       ? "none"
       : scale.signed
@@ -69,7 +72,7 @@ export function VisualizationLegend({
       className={`gc-viz-legend gc-viz-legend--${variant}${open ? " gc-viz-legend--open" : " gc-viz-legend--compact"}`}
       data-testid="viz-legend"
       aria-label="Visualization legend"
-      data-scale-m={scale.M}
+      data-scale-m={matrixScale && !matrixScale.available ? undefined : scale.M}
       data-scale-unit={scale.unit}
       data-legend-open={open ? "1" : "0"}
     >
@@ -88,7 +91,8 @@ export function VisualizationLegend({
       {encoding !== "structure" ? (
         <div data-testid="legend-scale" className="gc-viz-legend-scale">
           <div className="gc-viz-legend-scale-meta">
-            {scale.quantity} · M={formatScaleTick(scale.M)} {scale.unit}
+            {scale.quantity} · {matrixScale && !matrixScale.available ? "no data" :
+              `M=${matrixScale ? Number(scale.M.toPrecision(5)) : formatScaleTick(scale.M)} ${scale.unit}`}
             {scale.fallback ? " · fallback M=1" : ""}
           </div>
           <div
@@ -117,10 +121,11 @@ export function VisualizationLegend({
           </li>
           {encoding !== "structure" ? (
             <li className="gc-viz-legend-muted" data-testid="legend-transform">
-              {scale.transform} · 0 = no emission · + turquoise · − amber
+              {matrixScale && !matrixScale.available ? "No finite values" : matrixScale ? `${scale.M ? scale.transform : "M=0"} · 0 neutral · + turquoise${scale.signed ? " · − amber" : ""} · gray unavailable`
+                : `${scale.transform} · 0 = no emission · + turquoise · − amber`}
             </li>
           ) : null}
-          {overflow ? (
+          {matrixScale ? null : overflow ? (
             <div data-testid="legend-overflow" className="gc-viz-legend-overflow">
               |v| exceeds M · raw value shown in inspector
             </div>
@@ -135,7 +140,7 @@ export function VisualizationLegend({
         <>
           <div className="gc-viz-legend-muted" data-testid="legend-overlay" data-overlay={overlay}>
             {lodBit ? `${lodBit} · ` : ""}
-            {overlay === "temporal" ? "Δt parent" : dataSide === "diff" ? "Δ B−A" : `Side ${dataSide}`}
+            {matrixScale?.unit === "parameter" ? "Shared parameters" : !matrixScale && overlay === "temporal" ? "Δt parent" : dataSide === "diff" ? "Δ B−A" : `Side ${dataSide}`}
           </div>
           <span className="gc-viz-legend-sr" data-testid="legend-side">
             {sideLine}

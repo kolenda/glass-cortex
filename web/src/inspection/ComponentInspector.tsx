@@ -1,10 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { buildModelGraph, graphNeighbors, nodeById } from "./modelGraph";
 import { STAGE_LABELS } from "./stages";
-import { softmaxDistribution } from "./distribution";
+import { activationView, tensorDisplay, type MatrixDisplay } from "./matrixDisplay";
 import { stats1d } from "./tensorStats";
 import type { PositionSnapshot } from "./types";
 import { TensorHeatmap } from "./TensorHeatmap";
+import { matrixToHeatIndex, heatToMatrixIndex } from "./selectionMapping";
 import { presentationGrid } from "./tensorPresentation";
 import { AttentionRows } from "./AttentionRows";
 import { InspectionValueField } from "./InspectionValueField";
@@ -14,6 +15,9 @@ import type { OperationTrace } from "./operationTrace";
 import { activationSlice } from "./tensorResolver";
 import { LINEAR_INPUT_STAGE, termPathFacts, weightFacts } from "./selectionAddress";
 import { formatInspectScalar } from "./inspectFormat";
+import { componentActivationAt } from "./liveMeasures";
+import { GC_STAGE_BLOCK_OUTPUT } from "./stages";
+import type { SceneSelection } from "../scene/sceneTypes";
 
 type Props = {
   nodeId: string | null;
@@ -33,62 +37,22 @@ type Props = {
   onExplainIndex?: (outputIndex: number, inputIndex?: number) => void;
   onOpenMatrix?: () => void;
   matrixPickedFlat?: number | null;
+  operationPickedIndex?: number | null;
+  onPickOperationIndex?: (index: number) => void;
   matrixShape?: { rows: number; cols: number } | null;
+  matrix?: MatrixDisplay | null;
   matrixValues?: Float32Array | null;
+  activationMatrixCols?: number | null;
+  onPickActivationMatrix?: (flat: number) => void;
   operationTrace?: OperationTrace | null;
   operationTraceB?: OperationTrace | null;
   operationLoading?: boolean;
   operationError?: string | null;
   onTraceTermIndex?: (i: number) => void;
   traceTermIndex?: number;
+  selection?: SceneSelection;
+  deltaAvailable?: boolean;
 };
-
-function pairDiffViews(
-  viewA: { values: Float32Array; rows: number; cols: number },
-  viewB: { values: Float32Array; rows: number; cols: number },
-  stage: number | undefined,
-): { values: Float32Array; rows: number; cols: number } | null {
-  if (viewA.values.length === viewB.values.length && viewA.cols === viewB.cols) {
-    const d = new Float32Array(viewA.values.length);
-    for (let i = 0; i < d.length; i++) d[i] = viewB.values[i] - viewA.values[i];
-    return { values: d, rows: viewA.rows, cols: viewA.cols };
-  }
-  if (stage === 7 || stage === 8) {
-    const cols = Math.min(viewA.cols, viewB.cols);
-    const rows = Math.min(viewA.rows, viewB.rows);
-    const d = new Float32Array(rows * cols);
-    for (let r = 0; r < rows; r++) {
-      for (let t = 0; t < cols; t++) {
-        d[r * cols + t] = viewB.values[r * viewB.cols + t] - viewA.values[r * viewA.cols + t];
-      }
-    }
-    return { values: d, rows, cols };
-  }
-  return viewA;
-}
-
-function viewForStage(
-  snap: PositionSnapshot,
-  layer: number,
-  stage: number,
-  head: number,
-  w: number,
-): { values: Float32Array; rows: number; cols: number } | null {
-  const d = snap.descriptors.find((x) => x.stage === stage && x.layer === layer);
-  if (!d) return null;
-  if (stage === 8 || stage === 7) {
-    const cols = d.cols > 0 ? d.cols : w;
-    const rows = head >= 0 ? 1 : d.rows;
-    const n = head >= 0 ? cols : d.rows * cols;
-    const values =
-      head >= 0
-        ? snap.values.subarray(d.offsetFloats + head * cols, d.offsetFloats + head * cols + cols)
-        : snap.values.subarray(d.offsetFloats, d.offsetFloats + n);
-    return { values, rows, cols };
-  }
-  const n = d.rows * d.cols;
-  return { values: snap.values.subarray(d.offsetFloats, d.offsetFloats + n), rows: d.rows, cols: d.cols };
-}
 
 export function ComponentInspector({
   nodeId,
@@ -108,60 +72,50 @@ export function ComponentInspector({
   onExplainIndex,
   onOpenMatrix,
   matrixPickedFlat,
+  operationPickedIndex,
+  onPickOperationIndex,
   matrixShape,
+  matrix,
   matrixValues,
+  activationMatrixCols,
+  onPickActivationMatrix,
   operationTrace,
   operationTraceB,
   operationLoading,
   operationError,
   onTraceTermIndex,
   traceTermIndex,
+  selection = null,
+  deltaAvailable = false,
 }: Props) {
   const [pickedIndex, setPickedIndex] = useState<number | null>(null);
+  useEffect(() => {
+    if (selection) setPickedIndex(selection.dim);
+    else setPickedIndex(null);
+  }, [selection]);
   const vectorPick = pickedIndex;
   const graph = useMemo(() => buildModelGraph(), []);
   const neighbors = nodeId ? graphNeighbors(graph, nodeId) : { inputs: [], outputs: [] };
-  const w = position + 1;
+  const inspectStage =
+    stage ??
+    (layer !== undefined && layer >= 0 && selection && nodeId?.match(/^block\/\d+$/) ? GC_STAGE_BLOCK_OUTPUT : undefined);
 
-  const asDisplayed=(v:{values:Float32Array;rows:number;cols:number}|null)=>v&&(nodeId==="output/softmax"||nodeId==="output/prediction")?{...v,values:Float32Array.from(softmaxDistribution(v.values).probs)}:v;
-  const viewA =asDisplayed(
-    snap && stage !== undefined && layer !== undefined
-      ? viewForStage(snap, layer, stage, head, w)
-      : snap && stage === 19
-        ? (() => {
-            const d = snap.descriptors.find((x) => x.stage === 19);
-            return d
-              ? { values: snap.values.subarray(d.offsetFloats, d.offsetFloats + d.rows), rows: d.rows, cols: 1 }
-              : null;
-          })()
-        : null);
+  const selectionActivation = useMemo(() => {
+    if (!selection) return null;
+    return componentActivationAt(snap, snapOther, selection.layer, selection.dim, dataSide, deltaAvailable);
+  }, [selection, snap, snapOther, dataSide, deltaAvailable]);
 
-  const viewB =asDisplayed(
-    snapOther && stage !== undefined && layer !== undefined
-      ? viewForStage(snapOther, layer, stage, head, positionOther + 1)
-      : snapOther && stage === 19
-        ? (() => {
-            const d = snapOther.descriptors.find((x) => x.stage === 19);
-            return d
-              ? {
-                  values: snapOther.values.subarray(d.offsetFloats, d.offsetFloats + d.rows),
-                  rows: d.rows,
-                  cols: 1,
-                }
-              : null;
-          })()
-        : null);
-
-  const displayView =
-    dataSide === "B" && viewB
-      ? viewB
-      : dataSide === "diff" && viewA && viewB
-        ? pairDiffViews(viewA, viewB, stage)
-        : viewA;
-
-  const heatPres = viewA ? presentationGrid(viewA.rows, viewA.cols, viewA.values.length) : null;
-  const st = displayView ? stats1d(displayView.values) : null;
-  const stageName = stage !== undefined ? STAGE_LABELS[stage] : undefined;
+  const viewA = matrix ? null : activationView(snap, layer, inspectStage, head, position, nodeId);
+  const viewB = matrix ? null : activationView(snapOther, layer, inspectStage, head, positionOther, nodeId);
+  const { view: displayView, scale } = matrix ?? tensorDisplay(viewA, viewB, dataSide, inspectStage, nodeId);
+  const weights = matrix?.scale.unit === "parameter";
+  const attentionCols = (inspectStage === 7 || inspectStage === 8) ? displayView?.cols : undefined;
+  const heatPick = weights ? matrixPickedFlat : onPickOperationIndex ? operationPickedIndex : activationMatrixCols != null
+    ? matrixPickedFlat == null ? null : matrixToHeatIndex(matrixPickedFlat, activationMatrixCols, attentionCols)
+    : vectorPick;
+  const heatPres = displayView ? presentationGrid(displayView.rows, displayView.cols, displayView.values.length) : null;
+  const st = displayView ? stats1d(displayView.values.filter(Number.isFinite)) : null;
+  const stageName = inspectStage !== undefined ? STAGE_LABELS[inspectStage] : undefined;
   const showAttn = stage === 8 && layer !== undefined && onPickToken;
 
   return (
@@ -172,8 +126,30 @@ export function ComponentInspector({
         {layer !== undefined && layer>=0 ? ` · L${layer}` : ""}
         {stageName ? ` · ${stageName}` : ""}
         {head >= 0 ? ` · H${head}` : ""}
-        {viewA ? ` · shape ${viewA.rows}×${viewA.cols}` : ""}
+        {displayView ? ` · ${weights ? "Weights · " : ""}shape ${displayView.rows}×${displayView.cols}` : ""}
       </p>
+      {selection && selection.layer === layer ? (
+        <p className="gc-inspector-meta" data-testid="component-selection">
+          Dim {selection.dim}
+          {selectionActivation?.display != null ? (
+            <>
+              {" "}
+              · A={formatInspectScalar(selectionActivation.a ?? Number.NaN)}
+              {selectionActivation.b != null && Number.isFinite(selectionActivation.b) ? (
+                <>
+                  {" "}
+                  · B={formatInspectScalar(selectionActivation.b)}
+                  {deltaAvailable && selectionActivation.a != null && Number.isFinite(selectionActivation.a) ? (
+                    <> · Δ={formatInspectScalar(selectionActivation.b - selectionActivation.a)}</>
+                  ) : null}
+                </>
+              ) : null}
+            </>
+          ) : (
+            " · value pending"
+          )}
+        </p>
+      ) : null}
       {!snap ? <p className="gc-inspector-meta">Run comparison to load capture.</p> : null}
 
       {neighbors.inputs.length > 0 ? (
@@ -236,7 +212,7 @@ export function ComponentInspector({
         </ul>
       ) : null}
 
-      {viewA && heatPres && viewA.values.length > 1 ? (
+      {displayView && heatPres && displayView.values.length > 1 ? (
         <>
           {onOpenMatrix ? (
             <button type="button" className="linkish" data-testid="open-matrix-lod3" onClick={onOpenMatrix}>
@@ -244,13 +220,20 @@ export function ComponentInspector({
             </button>
           ) : null}
           <TensorHeatmap
-            values={viewA.values}
-            valuesB={viewB?.values ?? null}
-            mode={dataSide === "B" ? "B" : dataSide === "diff" ? "diff" : "A"}
+            values={displayView.values}
+            scale={scale}
             rows={heatPres.rows}
             cols={heatPres.cols}
-            pickedIndex={vectorPick}
-            onPickIndex={setPickedIndex}
+            pickedIndex={heatPick}
+            onPickIndex={(index) => {
+              setPickedIndex(index);
+              if (weights) onPickActivationMatrix?.(index);
+              else if (onPickOperationIndex) onPickOperationIndex(index);
+              else if (activationMatrixCols != null && displayView) {
+                const flat = heatToMatrixIndex(index, activationMatrixCols, attentionCols);
+                if (flat != null) onPickActivationMatrix?.(flat);
+              }
+            }}
           />
         </>
       ) : null}
@@ -259,7 +242,7 @@ export function ComponentInspector({
         <p className="gc-inspector-meta">
           [{vectorPick}] A={formatInspectScalar(viewA.values[vectorPick])}
           {viewB ? ` · B=${formatInspectScalar(viewB.values[vectorPick])} · Δ=${formatInspectScalar(viewB.values[vectorPick] - viewA.values[vectorPick])}` : ""}
-          {layer !== undefined && stage !== undefined && onExplainIndex ? (
+          {layer !== undefined && inspectStage !== undefined && onExplainIndex ? (
             <>
               {" "}
               <button type="button" className="linkish" data-testid="explain-value" onClick={() => onExplainIndex(vectorPick)}>

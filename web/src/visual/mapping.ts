@@ -4,6 +4,15 @@ import type { RunResult } from "../worker/types";
 import type { FiberEdge } from "../sensitivity";
 import type { ComponentVisual, FiberVisual, VisualRole } from "./types";
 import type { DataSide, SceneSelection } from "../scene/sceneTypes";
+import type { PositionSnapshot } from "../inspection/types.ts";
+import { activationFieldsForComponent } from "./componentEncoding.ts";
+
+export type MapComponentsOptions = {
+  encoding?: "structure" | "activations" | "weights";
+  snapA?: PositionSnapshot | null;
+  snapB?: PositionSnapshot | null;
+  deltaAvailable?: boolean;
+};
 
 export function computeGlobalStrengthMax(
   a: Float32Array | null,
@@ -76,10 +85,13 @@ export function mapComponents(
   dataSide: DataSide,
   selection: SceneSelection,
   edges: FiberEdge[],
+  options: MapComponentsOptions = {},
 ): ComponentVisual[] {
   if (!runA) return [];
+  const encoding = options.encoding ?? "structure";
   const dim = runA.dim;
   const layers = runA.nLayers;
+  const deltaAvailable = options.deltaAvailable ?? false;
   const inDims = new Set<string>();
   const outDims = new Set<string>();
   if (selection) {
@@ -102,6 +114,27 @@ export function mapComponents(
       if (dataSide === "B" && runB) value = vb;
       else if (dataSide === "diff" && runB) value = vb - va;
 
+      let missing = false;
+      let intensity: number | undefined;
+      let overflow = false;
+      if (encoding === "activations") {
+        const fields = activationFieldsForComponent(
+          L,
+          d,
+          dataSide,
+          deltaAvailable,
+          options.snapA ?? null,
+          options.snapB ?? null,
+          runA.blockOutputs,
+          runB?.blockOutputs ?? null,
+          dim,
+        );
+        missing = fields.missing;
+        value = fields.activation;
+        intensity = fields.intensity;
+        overflow = fields.overflow;
+      }
+
       let role: VisualRole = selection ? "background" : "normal";
       const key = `${L}-${d}`;
       if (selection?.layer === L && selection.dim === d) role = "selected";
@@ -109,14 +142,21 @@ export function mapComponents(
       else if (outDims.has(key)) role = "outgoing";
       else if (!selection) role = "normal";
 
-      out.push({
+      const row: ComponentVisual = {
         layer: L,
         dim: d,
         position: [p.x, p.y, p.z],
         activation: value,
         role,
-        layerTint: layerTint(L, selection),
-      });
+        layerTint: encoding === "activations" ? layerTint(L, null) : layerTint(L, selection),
+      };
+      if (encoding === "activations") {
+        row.signed = true;
+        row.missing = missing;
+        row.intensity = intensity;
+        row.overflow = overflow;
+      }
+      out.push(row);
     }
   }
   return out;

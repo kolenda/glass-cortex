@@ -1,5 +1,4 @@
 import { globalStages } from "./navigationModel";
-import { softmaxDistribution } from "../inspection/distribution";
 import { Billboard, Text } from "@react-three/drei";
 import { useFrame, useThree } from "@react-three/fiber";
 import { useMemo, useRef } from "react";
@@ -7,14 +6,13 @@ import { InstancedMesh, Matrix4, MeshBasicMaterial, SphereGeometry, Color } from
 
 import { Quaternion, Vector3 } from "three";
 import { buildModelGraph, type ModelNode } from "../inspection/modelGraph";
-import type { DataSide } from "./sceneTypes";
+import type { DataSide, SceneSelection } from "./sceneTypes";
 import type { RunResult } from "../worker/types";
 import type { ComponentVisual } from "../visual/types";
 import type { ExplorerLod } from "./explorerLayout";
 import {
   SOLID_HALF,
   buildExplorerLayout,
-  shiftedPanelX,
   type ExplorerLayout,
 } from "./explorerLayout3d";
 import { GlassPanels } from "./GlassPanels";
@@ -97,13 +95,10 @@ type Props = {
   operationTraceB?: OperationTrace | null;
   snapA: PositionSnapshot | null;
   snapB: PositionSnapshot | null;
-  inspectPositionA: number;
-  inspectPositionB: number;
+  matrix: import("../inspection/matrixDisplay").MatrixDisplay | null;
   matrixPickedFlat: number | null;
   onMatrixPick: (flatIndex: number) => void;
   onPickTerm?: (index: number) => void;
-  matrixWeightA: Float32Array | null;
-  matrixWeightB: Float32Array | null;
   matrixWeightShape: { rows: number; cols: number } | null;
   sensitivityFibers?: import("../visual/types").FiberVisual[];
   fiberAnimate?: boolean;
@@ -119,30 +114,6 @@ type Props = {
   parentSnapB?: PositionSnapshot | null;
   clock?: import("./liveGpu").LiveGpuClock;
 };
-
-function tensorViewForNode(
-  snap: PositionSnapshot | null,
-  layer: number | undefined,
-  stage: number | undefined,
-  head: number,
-  position: number,
-): { values: Float32Array; rows: number; cols: number } | null {
-  if (!snap || snap.position!==position || layer === undefined || stage === undefined) return null;
-  const w = position + 1;
-  const d = snap.descriptors.find((x) => x.stage === stage && x.layer === layer);
-  if (!d) return null;
-  if (stage === 8 || stage === 7) {
-    const cols = d.cols > 0 ? d.cols : w;
-    const n = head >= 0 ? cols : d.rows * cols;
-    const values =
-      head >= 0
-        ? snap.values.subarray(d.offsetFloats + head * cols, d.offsetFloats + head * cols + cols)
-        : snap.values.subarray(d.offsetFloats, d.offsetFloats + n);
-    return { values, rows: head >= 0 ? 1 : d.rows, cols };
-  }
-  const n = d.rows * d.cols;
-  return { values: snap.values.subarray(d.offsetFloats, d.offsetFloats + n), rows: d.rows, cols: d.cols };
-}
 
 export type ExplorerProbePick = {
   id: string;
@@ -216,28 +187,33 @@ function explorerActivations(
   expandedLayer: number | null,
   encoding: "structure" | "activations" | "weights",
   deltaAvailable: boolean,
+  selection: SceneSelection,
+  panelOffsets: number[],
 ): ComponentVisual[] {
   const dim = 64;
   const layers = 5;
-  const sx = getRenderSettings().panels.spacingX;
-  const nav = { lod, expandedLayer };
+
   const M = scaleM("residualSigned").M;
   const out: ComponentVisual[] = [];
   for (let L = 0; L < layers; L++) {
     if (lod >= 2 && expandedLayer === L) continue;
-    const shift = shiftedPanelX(L, sx, nav) - (L - 2) * sx;
+    const shift = panelOffsets[L];
     for (let d = 0; d < dim; d++) {
       const p = dimWorld(L, d);
       p.x += shift;
       const value = residualValue(snapA, snapB, L, d, dataSide, deltaAvailable);
       const missing = value == null;
       const activation = value ?? 0;
+      let role: ComponentVisual["role"] = selection ? "background" : "normal";
+      if (selection?.layer === L && selection.dim === d) role = "selected";
+      else if (selection && selection.layer === L + 1 && selection.dim === d) role = "outgoing";
+      else if (selection && selection.layer === L - 1 && selection.dim === d) role = "incoming";
       out.push({
         layer: L,
         dim: d,
         position: [p.x, p.y, p.z],
         activation,
-        role: "normal",
+        role,
         layerTint: L <= 1 ? "cyan" : L >= 3 ? "amber" : "neutral",
         intensity: encoding === "activations" && !missing ? scaleIntensity(activation, M) : undefined,
         signed: true,
@@ -479,13 +455,10 @@ export function ExplorerScene3D({
   operationTraceB = null,
   snapA,
   snapB,
-  inspectPositionA,
-  inspectPositionB,
+  matrix,
   matrixPickedFlat,
   onMatrixPick,
   onPickTerm,
-  matrixWeightA,
-  matrixWeightB,
   matrixWeightShape,
   sensitivityFibers = [],
   fiberAnimate = false,
@@ -505,7 +478,7 @@ export function ExplorerScene3D({
   const graph = useMemo(() => buildModelGraph(), []);
   const layout = useMemo(
     () => buildExplorerLayout(graph, { lod, expandedLayer, detail }),
-    [graph, lod, expandedLayer, detail],
+    [graph, lod, expandedLayer, detail?.mode, detail?.ownerId, detail?.rows, detail?.cols, detail?.tensor?.stage],
   );
   const sideVectors = useMemo(() => {
     if (!detail || detail.mode !== "matrix" || !detail.tensor) return null;
@@ -531,37 +504,6 @@ export function ExplorerScene3D({
     };
   }, [detail, snapA, snapB, parentSnapA, parentSnapB, matrixWeightShape]);
 
-  const matrixTensor = useMemo(() => {
-    if (!detail || detail.mode !== "matrix" || !detail.tensor) return null;
-    const { layer, stage } = detail.tensor;
-    const head = detail.attHead ?? -1;
-    if (detail.matrixSource === "weight") {
-      if(!matrixWeightShape || !matrixWeightA || matrixWeightShape.rows!==detail.rows || matrixWeightShape.cols!==detail.cols) return null;
-      const { rows, cols } = matrixWeightShape;
-      if (matrixWeightA.length !== rows * cols) return null;
-      return {
-        viewA: { values: matrixWeightA, rows, cols },
-        viewB: matrixWeightB && matrixWeightB.length === matrixWeightA.length ? { values: matrixWeightB, rows, cols } : null,
-      };
-    }
-    const viewA = tensorViewForNode(snapA, layer, stage, head, inspectPositionA);
-    const viewB = tensorViewForNode(snapB, layer, stage, head, inspectPositionB);
-    const adapt = (v:typeof viewA) => {
-      if(!v) return null;
-      const probability = ["output/softmax","output/prediction"].includes(detail.ownerId);
-      const values = probability ? Float32Array.from(softmaxDistribution(v.values).probs) : v.values;
-      return {...v,values,rows:detail.rows ?? v.rows,cols:stage===7||stage===8?v.cols:detail.cols ?? v.cols};
-    };
-    const a=adapt(viewA), b=adapt(viewB);
-    if(dataSide==="B")return {viewA:b,viewB:b};
-    if(dataSide==="diff"&&a&&b&&a.cols!==b.cols){
-      // Compare only matching (head, token) addresses.
-      const cols=Math.min(a.cols,b.cols);
-      const trim=(v:NonNullable<typeof a>)=>({...v,cols,values:Float32Array.from({length:cols*v.rows},(_,i)=>v.values[Math.floor(i/cols)*v.cols+i%cols])});
-      return {viewA:trim(a),viewB:trim(b)};
-    }
-    return {viewA:a,viewB:b};
-  }, [detail, dataSide, snapA, snapB, inspectPositionA, inspectPositionB, matrixWeightA, matrixWeightB, matrixWeightShape]);
   const idToNode = useMemo(() => {
     const m = new Map<string, ModelNode>();
     for (const n of graph.nodes) m.set(n.id, n);
@@ -601,8 +543,11 @@ export function ExplorerScene3D({
   }, [dataSide, fiberValues, operationTrace, operationTraceB]);
 
   const activations = useMemo(
-    () => (lod >= 1 ? explorerActivations(snapA, snapB, dataSide, lod, expandedLayer, encoding, deltaAvailable) : []),
-    [snapA, snapB, dataSide, lod, expandedLayer, encoding, deltaAvailable],
+    () =>
+      lod >= 1
+        ? explorerActivations(snapA, snapB, dataSide, lod, expandedLayer, encoding, deltaAvailable, residualSelection, layout.panelOffsets)
+        : [],
+    [snapA, snapB, dataSide, lod, expandedLayer, encoding, deltaAvailable, residualSelection, layout],
   );
 
   const residualFibers = useMemo(() => {
@@ -624,11 +569,10 @@ export function ExplorerScene3D({
     if (lod < 1) return null;
     const layer = expandedLayer === 2 ? 1 : 2;
     if (lod >= 2 && expandedLayer === layer) return null;
-    const sx = getRenderSettings().panels.spacingX;
     const p = dimWorld(layer, 27);
-    p.x += shiftedPanelX(layer, sx, { lod, expandedLayer }) - (layer - 2) * sx;
+    p.x += layout.panelOffsets[layer];
     return [p.x, p.y, p.z] as [number, number, number];
-  }, [lod, expandedLayer]);
+  }, [lod, expandedLayer, layout]);
 
   const half = lod === 0 ? SOLID_HALF.lod0 : lod === 2 ? SOLID_HALF.lod2 : SOLID_HALF.lod1;
   const labelSize = lod === 0 ? 0.2 : 0.12;
@@ -642,10 +586,7 @@ export function ExplorerScene3D({
           selection={null}
           skipLayer={lod >= 2 ? expandedLayer : null}
           muted={!!detail && detail.mode !== "none"}
-          xShiftForLayer={(L) => {
-            const sx = getRenderSettings().panels.spacingX;
-            return shiftedPanelX(L, sx, { lod, expandedLayer }) - (L - 2) * sx;
-          }}
+          xShiftForLayer={(L) => layout.panelOffsets[L]}
         />
       ) : null}
       {lod === 1 ? (
@@ -677,13 +618,12 @@ export function ExplorerScene3D({
       {lod >= 1 ? (
         <ComponentField
           components={activations}
+          hoverEnabled={lod === 1 && !detail}
           renderOrder={2}
           muted={!!detail && detail.mode !== "none"}
           onSelect={(sel) => {
-            if (!sel||detail) return;
+            if (!sel || detail) return;
             onSelectResidual?.(sel);
-            const node = idToNode.get(`block/${sel.layer}`);
-            if (node) onSelectNode(node);
           }}
         />
       ) : null}
@@ -792,13 +732,14 @@ export function ExplorerScene3D({
         );
       })}
       {detail?.mode === "matrix" && layout.detailAnchor ? (
-        <group name="nav-tensor" userData={{owner:detail.ownerId,navPart:"tensor",navAnchor:layout.detailAnchor}}>{matrixTensor?.viewA && <TensorField
+        <group name="nav-tensor" userData={{owner:detail.ownerId,navPart:"tensor",navAnchor:layout.detailAnchor}}>{matrix?.view && <TensorField
           position={layout.detailAnchor}
-          values={matrixTensor.viewA.values}
-          valuesB={matrixTensor.viewB?.values ?? null}
+          values={matrix.base ?? matrix.view.values}
+          display={matrix.view.values}
+          scale={matrix.scale}
           mode={dataSide}
-          rows={matrixTensor.viewA.rows}
-          cols={matrixTensor.viewA.cols}
+          rows={matrix.view.rows}
+          cols={matrix.view.cols}
           inputValues={sideVectors?.inputA ?? null}
           outputValues={sideVectors?.outputA ?? null}
           inputB={sideVectors?.inputB ?? null}
@@ -812,15 +753,7 @@ export function ExplorerScene3D({
           ownerId={detail.ownerId}
           onPickCell={(_r, _c, flat) => onMatrixPick(flat)}
           matrixSource={detail.matrixSource === "weight" ? "weight" : "activation"}
-          visibleCols={
-            detail.tensor?.stage === 7 || detail.tensor?.stage === 8
-              ? dataSide === "B"
-                ? (snapB?.position ?? 0) + 1
-                : dataSide === "diff"
-                  ? Math.min(snapA?.position ?? 0, snapB?.position ?? snapA?.position ?? 0) + 1
-                  : (snapA?.position ?? snapB?.position ?? 0) + 1
-              : matrixTensor.viewA.cols
-          }
+          visibleCols={matrix.view.cols}
           frameId={frameId}
           clock={clock}
           overlay={overlay}

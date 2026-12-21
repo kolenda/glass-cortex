@@ -21,6 +21,28 @@ export const STAGE_WEIGHT_TILE: Record<number, { weightId: number; rows: number;
 
 
 import type { ExplorerDetailPath } from "./explorerNavTypes";
+import { GC_STAGE_BLOCK_OUTPUT } from "../inspection/stages.ts";
+import type { ModelNode } from "../inspection/modelGraph.ts";
+
+/** Resolve owner/stage for LOD3 matrix open (block groups → stage 17). */
+export function matrixOpenTarget(n: ModelNode): { ownerId: string; layer: number; stage: number } | null {
+  let stage = n.stage ?? globalStages[n.id];
+  let ownerId = n.id;
+  let layer = n.layer ?? -1;
+  const blockGroup = /^block\/(\d+)$/.exec(n.id);
+  if (stage == null && blockGroup) {
+    stage = GC_STAGE_BLOCK_OUTPUT;
+    ownerId = `${n.id}/${stage}`;
+    layer = Number(blockGroup[1]);
+  }
+  const stageNode = /^block\/(\d+)\/(\d+)$/.exec(ownerId);
+  if (stage == null && stageNode) {
+    layer = Number(stageNode[1]);
+    stage = Number(stageNode[2]);
+  }
+  if (stage == null) return null;
+  return { ownerId, layer, stage };
+}
 
 
 export type NavigationMode = "Manual" | "Hybrid" | "Semantic";

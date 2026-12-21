@@ -1,3 +1,4 @@
+import { assetBaseUrl } from "../assetUrl.ts";
 /**
  * GC.4.3B — live worker coordinator audit.
  */
@@ -46,7 +47,7 @@ async function runAudit() {
     },
   };
 
-  worker.postMessage({ type: "init" });
+  worker.postMessage({ type: "init", assetBase: assetBaseUrl() });
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("ready timeout")), 30000);
     const onReady = (msg: Record<string, unknown>) => {

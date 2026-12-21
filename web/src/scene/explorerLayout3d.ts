@@ -6,7 +6,7 @@ import type { ModelGraph, ModelEdge, ModelNode } from "../inspection/modelGraph.
 import { nodesForLod, nodeById } from "../inspection/modelGraph.ts";
 import type { ExplorerDetailPath } from "./explorerNavTypes.ts";
 import type { OperationTrace } from "../inspection/operationTrace.ts";
-import { detailFocusAabb } from "./detailLayout.ts";
+import { detailFocusAabb, MATRIX_GAP } from "./detailLayout.ts";
 
 function detailStageFromOwner(ownerId: string): number {
   const m = /^block\/\d+\/(\d+)$/.exec(ownerId);
@@ -38,6 +38,7 @@ export type ExplorerLayout = {
   sceneBounds: { min: Vector3; max: Vector3 };
   focusCenter: Vector3;
   panelLayers: number[];
+  panelOffsets: number[];
   detailAnchor: [number, number, number] | null;
   detailOwnerHidden: string | null;
 };
@@ -248,6 +249,8 @@ export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): Explor
     bounds.max.set(4, 1, 1);
   }
 
+  const panelOffsets = Array.from({ length: 5 }, (_, layer) =>
+    shiftedPanelX(layer, spacingX, nav) - (layer - 2) * spacingX);
   let detailAnchor: [number, number, number] | null = null;
   if (nav.detail && nav.detail.mode !== "none") {
     const cx = shiftedPanelX(nav.expandedLayer ?? 2, spacingX, nav);
@@ -255,11 +258,29 @@ export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): Explor
     const anchorV = owner && owner.layer === undefined ? ioNodePosition(owner,spacingX,nav)
       : stageWorld(detailStageFromOwner(nav.detail.ownerId), cx);
     detailAnchor = [anchorV.x, anchorV.y, anchorV.z];
-    const attention = nav.detail.tensor?.stage === 7 || nav.detail.tensor?.stage === 8;
-    const rows = nav.detail.rows ?? (nav.detail.mode === "operation" ? 64 : 64);
-    const cols = attention ? 512 : (nav.detail.cols ?? (nav.detail.mode === "operation" ? 1 : 64));
-    const box = detailFocusAabb(anchorV, nav.detail.mode, rows, cols);
-    clearDetailVolume(picks, routes, box, nav.detail.ownerId, anchorV.x);
+    const { mode, rows = 64, cols = mode === "operation" ? 1 : 64 } = nav.detail;
+    const box = detailFocusAabb(anchorV, mode, rows, cols);
+    const left = box.min.x;
+    const right = box.max.x + (mode === "matrix" ? MATRIX_GAP + 0.14 : 0);
+    const half = nav.lod === 2 ? SOLID_HALF.lod2[0] : SOLID_HALF.lod1[0];
+    clearDetailVolume(picks, routes, left, right, anchorV.x, half);
+
+    // Keep each bank of panels together, consuming existing slack first.
+    const minX = Math.min(left, ...picks.map(p => p.world[0] - half));
+    const maxX = Math.max(right, ...picks.map(p => p.world[0] + half));
+    if (nav.lod === 2 && nav.expandedLayer !== null) {
+      const L = nav.expandedLayer;
+      const dxLeft = Math.min(0, minX - 0.5 - shiftedPanelX(L - 1, spacingX, nav));
+      const dxRight = Math.max(0, maxX + 0.5 - shiftedPanelX(L + 1, spacingX, nav));
+      for (let i = 0; i < panelOffsets.length; i++) {
+        panelOffsets[i] += i < L ? dxLeft : i > L ? dxRight : 0;
+      }
+    } else {
+      const dx = nav.detail.ownerId.startsWith("output/")
+        ? Math.min(0, left - 0.5 - panelOrigin(4).x)
+        : Math.max(0, right + 0.5 - panelOrigin(0).x);
+      panelOffsets.fill(dx);
+    }
     bounds.min.copy(box.min);
     bounds.max.copy(box.max);
   }
@@ -275,77 +296,36 @@ export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): Explor
     routes,
     sceneBounds: { min: bounds.min, max: bounds.max },
     focusCenter,
+    panelOffsets,
     panelLayers: nav.lod >= 1 ? [0, 1, 2, 3, 4] : [],
     detailAnchor,
     detailOwnerHidden: nav.detail?.ownerId ?? null,
   };
 }
 
-function insideBox(
-  box: { min: Vector3; max: Vector3 },
-  x: number,
-  y: number,
-  z: number,
-  pad = 0,
-): boolean {
-  return (
-    x >= box.min.x - pad &&
-    x <= box.max.x + pad &&
-    y >= box.min.y - pad &&
-    y <= box.max.y + pad &&
-    z >= box.min.z - pad &&
-    z <= box.max.z + pad
-  );
-}
-
-function pushOut(
-  w: [number, number, number],
-  box: { min: Vector3; max: Vector3 },
+/** Translate whole groups, including their branch bends, without collapsing columns. */
+function clearDetailVolume(
+  picks: LayoutPickNode[],
+  routes: ExplorerLayout["routes"],
+  left: number,
+  right: number,
   ownerX: number,
-): [number, number, number] {
-  const margin = 6;
-  if (w[0] <= ownerX) return [Math.min(w[0], box.min.x - margin), w[1], w[2]];
-  return [Math.max(w[0], box.max.x + margin), w[1], w[2]];
-}
-
-function segmentHits(
-  a: [number, number, number],
-  b: [number, number, number],
-  box: { min: Vector3; max: Vector3 },
-): boolean {
-  for (let s = 0; s <= 8; s++) {
-    const t = s / 8;
-    if (insideBox(box, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 0.05)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** Move LOD2 context outside the detail volume and bend edges over it. */
-export function clearDetailVolume(
-  picks: { id: string; world: [number, number, number] }[],
-  routes: { points: [number, number, number][] }[],
-  box: { min: Vector3; max: Vector3 },
-  ownerId: string,
-  ownerX: number,
+  half: number,
 ): void {
-  for (const pick of picks) {
-    if (pick.id === ownerId) continue;
-    pick.world = pushOut(pick.world, box, ownerX);
-  }
+  const xs = picks.map(p => p.world[0]);
+  const gap = half + 0.18;
+  const dxLeft = Math.min(0, left - gap - Math.max(...xs.filter(x => x <= ownerX)));
+  const dxRight = Math.max(0, right + gap - Math.min(...xs.filter(x => x > ownerX)));
+  for (const pick of picks) pick.world[0] += pick.world[0] <= ownerX ? dxLeft : dxRight;
   for (const route of routes) {
-    const pts = route.points;
-    if (pts.length < 2) continue;
-    let hit = false;
-    for (let i = 0; i < pts.length - 1; i++) {
-      if (segmentHits(pts[i], pts[i + 1], box)) hit = true;
+    const a = route.points[0][0];
+    const b = route.points[route.points.length - 1][0];
+    // The owner is replaced by the detail. Suppress links through its face.
+    if (a === ownerX || b === ownerX || (a < ownerX) !== (b < ownerX)) {
+      route.points = [];
+      continue;
     }
-    const a = pushOut(pts[0], box, ownerX);
-    const b = pushOut(pts[pts.length - 1], box, ownerX);
-    const left = a[0] < box.min.x && b[0] < box.min.x;
-    const right = a[0] > box.max.x && b[0] > box.max.x;
-    route.points = hit && !left && !right ? [] : [a, b];
+    for (const point of route.points) point[0] += a < ownerX ? dxLeft : dxRight;
   }
 }
 

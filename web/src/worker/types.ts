@@ -358,7 +358,7 @@ export type WorkerIn =
   | GenSeekRequest
   | GenCancelRequest
   | GenSyncRequest
-  | { type: "init"; requestId: number };
+  | { type: "init"; requestId: number; assetBase?: string };
 
 export type InspectTensorResponse = {
   type: "inspectTensor";

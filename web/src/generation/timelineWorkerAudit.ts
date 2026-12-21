@@ -1,3 +1,4 @@
+import { assetBaseUrl } from "../assetUrl.ts";
 import { GC41B_FIXTURE } from "./fixture.ts";
 import { createTimelineController } from "./timelineController.ts";
 
@@ -30,7 +31,7 @@ async function audit(): Promise<{ pass: boolean; detail: string }[]> {
   const fail = (detail: string) => checks.push({ pass: false, detail });
   const ok = (detail: string) => checks.push({ pass: true, detail });
   try {
-    worker.postMessage({ type: "init" });
+    worker.postMessage({ type: "init", assetBase: assetBaseUrl() });
     const ready = await waitMessage(worker, (msg) => msg.type === "ready");
     const vocab = Number(ready.vocabSize);
     if (vocab !== 512) fail(`vocab ${vocab}`);

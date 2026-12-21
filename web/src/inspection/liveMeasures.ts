@@ -3,6 +3,7 @@ import { softmaxDistribution } from "./distribution.ts";
 import { rmsOf } from "./scaleMap.ts";
 import type { PositionSnapshot } from "./types.ts";
 import type { DataSide } from "../scene/sceneTypes.ts";
+import { GC_STAGE_BLOCK_OUTPUT } from "./stages.ts";
 
 export type MeasureSide = "A" | "B" | "diff";
 
@@ -41,6 +42,35 @@ export function residualValue(
   const vb = b && dim >= 0 && dim < b.length ? b[dim] : null;
   return mixScalar(va, vb, side, deltaAvailable);
 }
+
+/** Block-output (stage 17) activation for one component; snaps preferred over compare caches. */
+export function componentActivationAt(
+  snapA: PositionSnapshot | null,
+  snapB: PositionSnapshot | null,
+  layer: number,
+  dim: number,
+  dataSide: MeasureSide,
+  deltaAvailable: boolean,
+  blockOutputsA?: ArrayLike<number> | null,
+  blockOutputsB?: ArrayLike<number> | null,
+  stride = 64,
+): { a: number | null; b: number | null; display: number | null } {
+  const aSnap = residualValue(snapA, null, layer, dim, "A", false);
+  const bSnap = residualValue(null, snapB, layer, dim, "B", false);
+  const displaySnap = residualValue(snapA, snapB, layer, dim, dataSide, deltaAvailable);
+  if (aSnap != null || bSnap != null || displaySnap != null) {
+    return { a: aSnap, b: bSnap, display: displaySnap };
+  }
+  const idx = layer * stride + dim;
+  const a = blockOutputsA != null && idx >= 0 && idx < blockOutputsA.length ? blockOutputsA[idx]! : null;
+  const b = blockOutputsB != null && idx >= 0 && idx < blockOutputsB.length ? blockOutputsB[idx]! : null;
+  const finite = (v: number | null) => (v != null && Number.isFinite(v) ? v : null);
+  const fa = finite(a);
+  const fb = finite(b);
+  return { a: fa, b: fb, display: mixScalar(fa, fb, dataSide, deltaAvailable) };
+}
+
+export const LOD1_COMPONENT_STAGE = GC_STAGE_BLOCK_OUTPUT;
 
 export function residualRms(
   snapA: PositionSnapshot | null,

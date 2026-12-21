@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { matrixDisplay } from "./inspection/matrixDisplay";
+import { assetBaseUrl } from "./assetUrl";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { CompareResponse, WorkerOut } from "./worker/types";
 import InferenceWorker from "./worker/inference.worker?worker";
 import { createTimelineController, type TimelineController } from "./generation/timelineController";
@@ -48,15 +50,18 @@ import { SENS_FLOATS } from "./sensitivity";
 
 import { explorerViewCamera } from "./scene/explorerZoom";
 import type { ExplorerDetailPath } from "./scene/explorerNavTypes";
-import { globalStages, operationAddress, tensorPath, weightFor } from "./scene/navigationModel";
+import { globalStages, matrixOpenTarget, operationAddress, tensorPath, weightFor } from "./scene/navigationModel";
 import { traceAddress } from "./scene/navigationModel";
 import { activationSlice } from "./inspection/tensorResolver";
+import { componentActivationAt } from "./inspection/liveMeasures";
+import type { OperationTrace } from "./inspection/operationTrace";
+import { formatInspectScalar } from "./inspection/inspectFormat";
 import { softmaxDistribution as navDistribution } from "./inspection/distribution";
 
 import { installLiveGpuWindowApi } from "./scene/liveGpu";
 const model = buildModelGraph();
-const DEFAULT_A = "Once upon a time there was a little dog.";
-const DEFAULT_B = "Once upon a time there was a little cat.";
+const DEFAULT_A = "The dog runs";
+const DEFAULT_B = "The cat runs";
 
 type SideResult = NonNullable<CompareResponse["a"]>;
 
@@ -110,14 +115,14 @@ export function App() {
   const [explorerHead, setExplorerHead] = useState(2);
   const [explorerFitToken, setExplorerFitToken] = useState(0);
   const [explorerDetail, setExplorerDetail] = useState<ExplorerDetailPath | null>(null);
+  const [pendingOperation, setPendingOperation] = useState<ExplorerDetailPath | null>(null);
   useEffect(() => {
     (window as unknown as { __gcExplorerDetail?: ExplorerDetailPath | null }).__gcExplorerDetail = explorerDetail;
   }, [explorerDetail]);
   const [matrixPickedFlat, setMatrixPickedFlat] = useState<number | null>(null);
   const [matrixWeightA, setMatrixWeightA] = useState<Float32Array | null>(null);
-  const [matrixWeightB, setMatrixWeightB] = useState<Float32Array | null>(null);
   const [matrixWeightShape, setMatrixWeightShape] = useState<{ rows: number; cols: number } | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>("fibers");
+  const [viewMode, setViewMode] = useState<ViewMode>("explorer");
   const [dataSide, setDataSide] = useState<DataSide>("A");
   const [topK, setTopK] = useState(8);
   const [adjacentOnly, setAdjacentOnly] = useState(true);
@@ -148,9 +153,10 @@ export function App() {
   const timelineSnap = useTimelineSnapshot(timelineCtrl);
   const inspectionState = useInspectionStore(inspectionCoord?.store ?? null);
   const [shellMode, setShellMode] = useState<AppShellMode>("compare");
+  const shellModeRef = useRef(shellMode);
+  shellModeRef.current = shellMode;
+  const autoCompareStarted = useRef(false);
   const compareBundleRef = useRef<CompareBundle | null>(null);
-  const viewModeRef = useRef(viewMode);
-  viewModeRef.current = viewMode;
   const dispatchTimeline = useCallback((action: TimelineAction) => {
     if (
       action.type === "pause" ||
@@ -313,20 +319,12 @@ export function App() {
             labelsB: msg.b.tokenLabels,
           };
           compareBundleRef.current = bundle;
-          coordinatorRef.current?.setMode("compare");
-          coordinatorRef.current?.setCompare(bundle);
+          if (shellModeRef.current === "compare") {
+            coordinatorRef.current?.setMode("compare");
+            coordinatorRef.current?.setCompare(bundle);
+          }
         }
-        if (viewModeRef.current === "fibers" && msg.a && msg.b && workerRef.current) {
-          const positionA = msg.positionA ?? msg.a.ids.length - 1;
-          const positionB = msg.positionB ?? msg.b.ids.length - 1;
-          analysisRunIdRef.current = msg.runId;
-          workerRef.current.postMessage({
-            type: "computeFibers",
-            runId: msg.runId,
-            positionA,
-            positionB,
-          });
-        }
+
       }
       if (msg.type === "analyzeDifferences") {
         if (msg.requestId !== diffReq.current) return;
@@ -342,7 +340,7 @@ export function App() {
         );
       }
     };
-    w.postMessage({ type: "init", requestId: ++reqId.current });
+    w.postMessage({ type: "init", requestId: ++reqId.current, assetBase: assetBaseUrl() });
     return () => {
       coordinator.dispose();
       coordinatorRef.current = null;
@@ -390,7 +388,7 @@ export function App() {
   const [diffCursor, setDiffCursor] = useState(0);
   const [diffNext, setDiffNext] = useState<number | undefined>();
   const [linkMode, setLinkMode] = useState<"selected" | "row" | "column" | "filtered" | "all">("selected");
-  const [encoding, setEncoding] = useState<"structure" | "activations" | "weights">("structure");
+  const [encoding, setEncoding] = useState<"structure" | "activations" | "weights">("activations");
   const encodingTouched = useRef(false);
   const [encodingNote, setEncodingNote] = useState("");
   const [selectedOverlay, setSceneOverlay] = useState<"none" | "temporal">("none");
@@ -398,6 +396,46 @@ export function App() {
   useEffect(() => {
     inspectionCoord?.setTemporalWanted(sceneOverlay === "temporal");
   }, [inspectionCoord, sceneOverlay]);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const [treeWidth, setTreeWidth] = useState<number | null>(null);
+  const [inspectorWidth, setInspectorWidth] = useState<number | null>(null);
+  function resizePanel(side: "tree" | "inspector", wanted: number) {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const other = shell.querySelector<HTMLElement>(side === "tree" ? ".gc-explorer-inspector-col" : ".gc-explorer-nav-col");
+    const max = Math.max(0, Math.min(640, shell.clientWidth * 0.35, shell.clientWidth - (other?.offsetWidth ?? 0) - 232));
+    const min = Math.min(side === "tree" ? 160 : 200, max);
+    (side === "tree" ? setTreeWidth : setInspectorWidth)(Math.round(Math.max(min, Math.min(max, wanted))));
+  }
+  function dividerPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    event.currentTarget.dataset.dragging = "true";
+  }
+  function dividerPointerMove(side: "tree" | "inspector", event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.currentTarget.dataset.dragging !== "true" || !shellRef.current) return;
+    const rect = shellRef.current.getBoundingClientRect();
+    resizePanel(side, side === "tree" ? event.clientX - rect.left : rect.right - event.clientX);
+  }
+  function dividerKeyDown(side: "tree" | "inspector", event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const panel = shellRef.current?.querySelector<HTMLElement>(side === "tree" ? ".gc-explorer-nav-col" : ".gc-explorer-inspector-col");
+    if (!panel) return;
+    const direction = event.key === "ArrowRight" ? 1 : -1;
+    resizePanel(side, panel.offsetWidth + direction * (side === "tree" ? 1 : -1) * (event.shiftKey ? 40 : 10));
+  }
+  function divider(side: "tree" | "inspector") {
+    return <div className={`gc-panel-divider gc-panel-divider-${side}`} role="separator" tabIndex={0}
+      aria-orientation="vertical" aria-label={side === "tree" ? "Resize Explorer panel" : "Resize Inspector panel"}
+      onPointerDown={dividerPointerDown}
+      onPointerMove={(event) => dividerPointerMove(side, event)}
+      onPointerUp={(event) => { delete event.currentTarget.dataset.dragging; }}
+      onPointerCancel={(event) => { delete event.currentTarget.dataset.dragging; }}
+      onLostPointerCapture={(event) => { delete event.currentTarget.dataset.dragging; }}
+      onKeyDown={(event) => dividerKeyDown(side, event)} />;
+  }
   const [hideTree, setHideTree] = useState(false);
   const [hideInspector, setHideInspector] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -465,6 +503,17 @@ export function App() {
   const stage = explorerSelected?.stage ?? globalStages[explorerNodeId ?? ""];
   const activePosition = dataSide==="B"?inspectPosB:inspectPosA;
   const visiblePosition=dataSide==="diff"?Math.min(inspectPosA,inspectPosB):activePosition;
+  useEffect(() => {
+    const stage = explorerDetail?.tensor?.stage;
+    if (explorerDetail?.mode !== "matrix" || (stage !== 7 && stage !== 8)) return;
+    if (explorerDetail.cols !== visiblePosition + 1) {
+      setExplorerDetail({ ...explorerDetail, cols: visiblePosition + 1 });
+      setMatrixPickedFlat(null);
+    }
+  }, [explorerDetail, visiblePosition]);
+  const matrix = useMemo(() => matrixDisplay(explorerDetail, dataSide, snapAView, snapBView,
+    inspectPosA, inspectPosB, matrixWeightA, matrixWeightShape),
+    [explorerDetail, dataSide, snapAView, snapBView, inspectPosA, inspectPosB, matrixWeightA, matrixWeightShape]);
   const activeSnap = dataSide==="B"?snapBView:snapAView;
   const embeddingRow=(dataSide==="B"?snapBView:snapAView) ? (dataSide==="B"?displayed?.B.prefixIds:displayed?.A.prefixIds)?.[activePosition] ?? (dataSide==="B"?result?.b:result?.a)?.ids?.[activePosition] : (dataSide==="B"?result?.b:result?.a)?.ids?.[activePosition];
   const pickedScalar=useMemo(()=>{
@@ -472,14 +521,15 @@ export function App() {
     const {layer,stage}=explorerDetail.tensor;
     const value=(snap:PositionSnapshot|null)=>{
       const xs=snap&&activationSlice(snap,layer,stage);
-      if(!xs||matrixPickedFlat>=xs.length)return undefined;
+      if(!xs)return undefined;
       if(snap&&[7,8].includes(stage)){
-        const cap=explorerDetail.cols??512;
+        const cap=explorerDetail.cols??(snap.position+1);
         const row=Math.floor(matrixPickedFlat/cap);
         const col=matrixPickedFlat%cap;
         if(col>=snap.position+1)return undefined;
         return xs[row*(snap.position+1)+col];
       }
+      if(matrixPickedFlat>=xs.length)return undefined;
       return ["output/softmax","output/prediction"].includes(explorerDetail.ownerId)?navDistribution(xs).probs[matrixPickedFlat]:xs[matrixPickedFlat];
     };
     const a=value(snapAView),b=value(snapBView);
@@ -487,16 +537,28 @@ export function App() {
     const x=dataSide==="A"?a:dataSide==="B"?b:a!=null&&b!=null?b-a:undefined;
     return x?.toPrecision(6)??"N/A";
   },[matrixPickedFlat,explorerDetail,dataSide,snapAView,snapBView,inspectPosA,inspectPosB]);
-  const operationTrace = useMemo(()=>{
-    if(explorerDetail?.mode!=="operation") return null;
-    const detail = displayed?.detail;
-    if (!detail || detail.status === "missing") return null;
-    if (dataSide === "diff" && !detail.traceB) return null;
-    return dataSide === "B" ? detail.traceB : detail.traceA;
-  },[explorerDetail,displayed,dataSide]);
-  const operationTraceB = displayed?.detail.traceB ?? null;
-  const operationLoading = inspectionState.pending && explorerDetail?.mode === "operation" && displayed?.detail.status !== "ready";
-  const operationError = displayed?.detail.status === "unavailable" ? displayed.detail.reason : inspectionState.error;
+  const op = explorerDetail?.mode === "operation" ? explorerDetail : null;
+  const lastOperation = useRef<{ owner: string; output: number; sourceA: string | null; sourceB: string | null; a: OperationTrace | null; b: OperationTrace | null } | null>(null);
+  const detailFrame = displayed?.detail;
+  const operationSourceA = displayed?.A.source ? sourceCacheKey(displayed.A.source) : null;
+  const operationSourceB = displayed?.B.source ? sourceCacheKey(displayed.B.source) : null;
+  const traceMatches = !!op?.tensor && op.outputIndex != null && !!detailFrame?.address &&
+    detailFrame.address.layer === traceAddress(op.ownerId, op.tensor.layer, op.tensor.stage, op.outputIndex).layer &&
+    detailFrame.address.stage === traceAddress(op.ownerId, op.tensor.layer, op.tensor.stage, op.outputIndex).stage &&
+    detailFrame.address.outputIndex === traceAddress(op.ownerId, op.tensor.layer, op.tensor.stage, op.outputIndex).outputIndex &&
+    detailFrame.address.head === op.tensor.head && detailFrame.address.t === op.tensor.t;
+  if (op && traceMatches && detailFrame?.status === "ready") {
+    lastOperation.current = { owner: op.ownerId, output: op.outputIndex!, sourceA: operationSourceA, sourceB: operationSourceB, a: detailFrame.traceA, b: detailFrame.traceB };
+  }
+  const heldOperation = pendingOperation && op && lastOperation.current?.owner === op.ownerId &&
+    lastOperation.current.output === op.outputIndex && lastOperation.current.sourceA === operationSourceA &&
+    lastOperation.current.sourceB === operationSourceB ? lastOperation.current : null;
+  const traceA = traceMatches && detailFrame?.status !== "missing" ? detailFrame?.traceA ?? null : heldOperation?.a ?? null;
+  const traceB = traceMatches && detailFrame?.status !== "missing" ? detailFrame?.traceB ?? null : heldOperation?.b ?? null;
+  const operationTrace = dataSide === "B" ? traceB : dataSide === "diff" && !traceB ? null : traceA;
+  const operationTraceB = traceB;
+  const operationLoading = !heldOperation && inspectionState.pending && !!op && detailFrame?.status !== "ready";
+  const operationError = op && !heldOperation ? (detailFrame?.status === "unavailable" ? detailFrame.reason : inspectionState.error) : null;
 
   function snapshot() {
     return {lod:explorerLod,block:explorerBlock,nodeId:explorerNodeId,head:explorerHead,detail:explorerDetail,
@@ -551,6 +613,7 @@ export function App() {
   }
   function base(lod:0|1|2,block:number|null,id:string|null,save=true){
     if(save)remember();
+    setPendingOperation(null);
     setExplorerLod(lod);setExplorerBlock(lod===2?block:null);setExplorerNodeId(id);
     setExplorerDetail(null);setMatrixPickedFlat(null);setTraceTermIndex(undefined);
     if(lod!==1){setViewMode("explorer");setSelection(null);}
@@ -563,19 +626,45 @@ export function App() {
   }
   function openMatrixDetail(n=explorerSelected){
     if(!n)return;
-    const st=n.stage??globalStages[n.id];
-    if(st==null)return;
-    const d=tensorPath(n.id,n.layer??-1,st,visiblePosition);
+    const target = matrixOpenTarget(n);
+    if(!target)return;
+    const { ownerId, layer, stage } = target;
+    const d=tensorPath(ownerId,layer,stage,visiblePosition);
     if(d.matrixSource!=="weight"&&!activeSnap && !generateLive){onExplorerSelect(n);return;}
     remember();
-    base(n.layer==null?1:2,n.layer??null,n.id,false);
-    setViewMode("explorer");setExplorerDetail(d);
+    base(n.layer==null?1:2,n.layer??(layer>=0?layer:null),ownerId,false);
+    setViewMode("explorer");
+    setExplorerDetail(d);
+    setMatrixPickedFlat(null);
+    setTraceTermIndex(undefined);
+    setExplorerFitToken((t) => t + 1);
+  }
+  function pickOperationOutput(index: number) {
+    if (!op?.tensor || op.outputIndex == null) return;
+    const stage = op.tensor.stage;
+    const attention = stage === 7 || stage === 8;
+    const width = visiblePosition + 1;
+    const outputIndex = attention ? index % width : index;
+    const tensor = attention ? { ...op.tensor, head: Math.floor(index / width), t: outputIndex } : op.tensor;
+    if (outputIndex === op.outputIndex && tensor.head === op.tensor.head && tensor.t === op.tensor.t) {
+      if (pendingOperation) setPendingOperation({ ...op });
+      return;
+    }
+    setPendingOperation({ ...op, outputIndex, tensor });
+  }
+  function pickOperationTerm(index: number) {
+    setTraceTermIndex(index);
+    const shape = op?.tensor && weightFor(op.ownerId, op.tensor.stage);
+    if (shape && op?.outputIndex != null && index < shape.cols) setMatrixPickedFlat(op.outputIndex * shape.cols + index);
+    setExplorerDetail((d) => d?.mode === "operation" ? { ...d, termIndex: index } : d);
+    setPendingOperation((d) => d ? { ...d, termIndex: index } : d);
   }
   function explainPickedValue(outputIndex:number,inputIndex?:number,owner=explorerSelected){
     if(!owner||(!result?.ok && !generateLive && !displayed?.A.snapshot))return;
     const st=owner.stage??globalStages[owner.id];
     if(st==null)return;
     const matrix=tensorPath(owner.id,owner.layer??-1,st,visiblePosition);
+    setPendingOperation(null);
     remember();
     setViewMode("explorer");setDiffOpen(false);setExplorerNodeId(owner.id);
     const attention = st === 7 || st === 8;
@@ -643,26 +732,43 @@ export function App() {
   useEffect(()=>{
     history.current={past:[],future:[]};
   },[result?.runId, timelineSnap.runId]);
-  const op=explorerDetail?.mode==="operation"?explorerDetail:null;
+  useEffect(() => {
+    if (pendingOperation && (!op || op.ownerId !== pendingOperation.ownerId)) setPendingOperation(null);
+  }, [op?.ownerId, pendingOperation]);
+  const requestedOp = pendingOperation ?? op;
   useEffect(()=>{
-    if(!op?.tensor||op.outputIndex==null){
+    if(!requestedOp?.tensor||requestedOp.outputIndex==null){
       coordinatorRef.current?.setDetail(null);
       return;
     }
 
-    const {stage,layer}=op.tensor;
-    const addr = traceAddress(op.ownerId,layer,stage,op.outputIndex);
+    const {stage,layer}=requestedOp.tensor;
+    const addr = traceAddress(requestedOp.ownerId,layer,stage,requestedOp.outputIndex);
     coordinatorRef.current?.setDetail({
       operator: stage === 18 ? "finalRms" : stage !== 19 ? "stage" :
-        op.ownerId === "output/projection" ? "projection" :
-        ["output/softmax", "output/prediction"].includes(op.ownerId) ? "probability" : "logit",
-      head: op.tensor.head, t: op.tensor.t, termIndex: op.termIndex,
+        requestedOp.ownerId === "output/projection" ? "projection" :
+        ["output/softmax", "output/prediction"].includes(requestedOp.ownerId) ? "probability" : "logit",
+      head: requestedOp.tensor.head, t: requestedOp.tensor.t,
       layer: addr.layer,
       stage: addr.stage,
       outputIndex: addr.outputIndex,
       lod: 4,
     });
-  },[op?.ownerId,op?.outputIndex,op?.tensor?.layer,op?.tensor?.stage,op?.tensor?.head,op?.tensor?.t,op?.termIndex]);
+  },[requestedOp?.ownerId,requestedOp?.outputIndex,requestedOp?.tensor?.layer,requestedOp?.tensor?.stage,requestedOp?.tensor?.head,requestedOp?.tensor?.t]);
+  useEffect(() => {
+    if (!pendingOperation?.tensor || pendingOperation.outputIndex == null || !detailFrame?.address) return;
+    const address = traceAddress(pendingOperation.ownerId, pendingOperation.tensor.layer, pendingOperation.tensor.stage, pendingOperation.outputIndex);
+    if (detailFrame.address.layer !== address.layer || detailFrame.address.stage !== address.stage || detailFrame.address.outputIndex !== address.outputIndex ||
+        detailFrame.address.head !== pendingOperation.tensor.head || detailFrame.address.t !== pendingOperation.tensor.t) return;
+    if (detailFrame.status === "ready") {
+      setExplorerDetail(pendingOperation);
+      const shape = weightFor(pendingOperation.ownerId, pendingOperation.tensor.stage);
+      if (shape && pendingOperation.termIndex != null) setMatrixPickedFlat(pendingOperation.outputIndex * shape.cols + pendingOperation.termIndex);
+      setPendingOperation(null);
+    } else if (detailFrame.status === "unavailable") {
+      setPendingOperation(null);
+    }
+  }, [pendingOperation, detailFrame]);
   useEffect(() => {
     if (shellMode !== "compare") return;
     coordinatorRef.current?.setComparePositions(positionA, positionB);
@@ -673,7 +779,7 @@ export function App() {
   }, [generateLive]);
   const weightOwner=explorerDetail?.matrixSource==="weight"?explorerDetail.ownerId:null;
   useEffect(()=>{
-    setMatrixWeightA(null);setMatrixWeightB(null);setMatrixWeightShape(null);
+    setMatrixWeightA(null);setMatrixWeightShape(null);
     const worker=workerRef.current;
     if(!weightOwner||!explorerDetail?.tensor||!worker||loading)return;
     const spec=weightFor(weightOwner,explorerDetail.tensor.stage);
@@ -684,7 +790,7 @@ export function App() {
       if(m.type!=="inspectTensor"||m.requestId!==requestId)return;
       worker.removeEventListener("message",listener);
       if(m.ok&&m.data){
-        setMatrixWeightA(m.data);setMatrixWeightB(m.data);setMatrixWeightShape({rows:spec.rows,cols:spec.cols});
+        setMatrixWeightA(m.data);setMatrixWeightShape({rows:spec.rows,cols:spec.cols});
       }else setError(m.error??"Weight unavailable");
     };
     worker.addEventListener("message",listener);
@@ -962,14 +1068,42 @@ export function App() {
   }, [pair, dataSide]);
 
   const selDetail = useMemo(() => {
-    if (!pair || !selection || !sensView || !pair.a) return null;
+    if (!selection) return null;
+    const deltaOk = displayed?.deltaAvailable ?? false;
+    const act = componentActivationAt(
+      snapAView,
+      snapBView,
+      selection.layer,
+      selection.dim,
+      dataSide,
+      deltaOk,
+      pair?.a?.blockOutputs,
+      pair?.b?.blockOutputs,
+      pair?.a?.dim ?? 64,
+    );
+    if (act.display == null && act.a == null && act.b == null) return null;
+    const xA = act.a ?? Number.NaN;
+    const xB = act.b ?? Number.NaN;
+    if (!sensView || !pair?.a) {
+      return {
+        incoming: [] as ReturnType<typeof selectionSensitivity>["incoming"],
+        outgoing: [] as ReturnType<typeof selectionSensitivity>["outgoing"],
+        xA,
+        xB,
+        dx: deltaOk && Number.isFinite(xA) && Number.isFinite(xB) ? xB - xA : Number.NaN,
+        display: act.display,
+      };
+    }
     const { incoming, outgoing } = selectionSensitivity(sensView, selection);
-    const la = selection.layer;
-    const d = selection.dim;
-    const xA = pair.a.blockOutputs[la * pair.a.dim + d];
-    const xB = pair.b ? pair.b.blockOutputs[la * pair.b.dim + d] : Number.NaN;
-    return { incoming, outgoing, xA, xB, dx: Number.isFinite(xB) ? xB - xA : Number.NaN };
-  }, [pair, selection, sensView]);
+    return {
+      incoming,
+      outgoing,
+      xA,
+      xB,
+      dx: deltaOk && Number.isFinite(xA) && Number.isFinite(xB) ? xB - xA : Number.NaN,
+      display: act.display,
+    };
+  }, [pair, selection, sensView, snapAView, snapBView, dataSide, displayed?.deltaAvailable]);
 
   useEffect(() => {
     timelineCtrl?.dispatch({ type: "editDraft", patch: { promptA, promptB } });
@@ -985,11 +1119,13 @@ export function App() {
         if (!ok) return;
         timelineRef.current?.dispatch({ type: "cancel" });
       }
+      shellModeRef.current = next;
       cancelAnalyses();
+      if (next === "generate") autoCompareStarted.current = true;
       if (next === "compare") {
         coordinatorRef.current?.setMode("compare");
         if (compareBundleRef.current) coordinatorRef.current?.setCompare(compareBundleRef.current);
-        if (!encodingTouched.current) setEncoding("structure");
+        if (!encodingTouched.current) setEncoding("activations");
       }
       if (next === "generate" && !encodingTouched.current) setEncoding("activations");
       setShellMode(next);
@@ -1000,6 +1136,7 @@ export function App() {
   const runCompare = useCallback(() => {
     if (shellMode !== "compare") return;
     if (!workerRef.current) return;
+    autoCompareStarted.current = true;
     setRunning(true);
     setError(null);
     setProgress("Starting…");
@@ -1012,6 +1149,14 @@ export function App() {
       promptB,
     });
   }, [promptA, promptB, shellMode]);
+
+  useEffect(() => {
+    if (bench || loading || shellMode !== "compare" || autoCompareStarted.current) return;
+    const timer = window.setTimeout(() => {
+      if (!autoCompareStarted.current && shellModeRef.current === "compare") runCompare();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [bench, loading, shellMode, runCompare]);
 
   const currentPairKey = useCallback(() => {
     const frame = displayedRef.current;
@@ -1184,6 +1329,14 @@ export function App() {
   );
   const explorerEffectiveLod =
     explorerDetail?.mode === "operation" ? 4 : explorerDetail?.mode === "matrix" ? 3 : explorerLod;
+  const canOpenMatrix = useMemo(() => {
+    if (!explorerSelected) return false;
+    const target = matrixOpenTarget(explorerSelected);
+    if (!target) return false;
+    const d = tensorPath(target.ownerId, target.layer, target.stage, visiblePosition);
+    if (d.matrixSource !== "weight" && !activeSnap && !generateLive) return false;
+    return true;
+  }, [explorerSelected, visiblePosition, activeSnap, generateLive]);
 
   return (
     <>
@@ -1198,6 +1351,8 @@ export function App() {
             type="button"
             className={viewMode === "fibers" ? "active" : ""}
             onClick={() => {
+              const sameComponentView = viewMode === "explorer" && explorerLod === 1 && !explorerDetail;
+              if (viewMode !== "fibers" && !sameComponentView) setSelection(null);
               setViewMode("fibers");
               if (explorerLod !== 1 || explorerDetail) {
                 base(1,null,null);
@@ -1209,14 +1364,20 @@ export function App() {
           <button
             type="button"
             className={viewMode === "attention" ? "active" : ""}
-            onClick={() => setViewMode("attention")}
+            onClick={() => {
+              setViewMode("attention");
+              setSelection(null);
+            }}
           >
             Attention
           </button>
           <button
             type="button"
             className={viewMode === "explorer" ? "active" : ""}
-            onClick={() => setViewMode("explorer")}
+            onClick={() => {
+              if (viewMode !== "fibers" && viewMode !== "explorer") setSelection(null);
+              setViewMode("explorer");
+            }}
           >
             Explorer
           </button>
@@ -1321,19 +1482,19 @@ export function App() {
           </>
         ) : (
           <>
-            {pair?.a && pair?.b ? (
+            {result?.ok && result.a && result.b ? (
               <div className="gc-token-bars">
                 <TokenStrip
                   side="A"
-                  labels={pair.a.tokenLabels}
-                  ids={pair.a.ids}
+                  labels={result.a.tokenLabels}
+                  ids={result.a.ids}
                   position={positionA}
                   onPick={(i) => pickToken("A", i)}
                 />
                 <TokenStrip
                   side="B"
-                  labels={pair.b.tokenLabels}
-                  ids={pair.b.ids}
+                  labels={result.b.tokenLabels}
+                  ids={result.b.ids}
                   position={positionB}
                   onPick={(i) => pickToken("B", i)}
                 />
@@ -1347,7 +1508,9 @@ export function App() {
       </div>
 
       <main className="gc-main gc-main-explorer">
-          <div className={`gc-explorer-shell${hideTree || focusMode ? " hide-tree" : ""}${hideInspector || focusMode ? " hide-inspector" : ""}`} data-testid="unified-shell">
+          <div ref={shellRef} className={`gc-explorer-shell${hideTree || focusMode ? " hide-tree" : ""}${hideInspector || focusMode ? " hide-inspector" : ""}`}
+            style={{ "--gc-tree-width": treeWidth == null ? undefined : `${treeWidth}px`, "--gc-inspector-width": inspectorWidth == null ? undefined : `${inspectorWidth}px` } as CSSProperties}
+            data-testid="unified-shell">
             <aside className="gc-explorer-nav-col" aria-label="Explorer tree">
               <ExplorerGraph
                 lod={explorerLod}
@@ -1363,7 +1526,8 @@ export function App() {
                 onExpandNode={onExplorerExpand}
                 onBack={explorerBack}
                 effectiveLod={explorerDetail?.mode === "operation" ? 4 : explorerDetail?.mode === "matrix" ? 3 : explorerLod}
-                onOpenMatrix={() => openMatrixDetail()}
+                onOpenMatrix={canOpenMatrix ? () => openMatrixDetail() : undefined}
+                matrixOpenEnabled={canOpenMatrix}
                 onOpenOperation={() => {
                   if(explorerDetail?.mode==="matrix"&&matrixPickedFlat!=null){
                     const cols=explorerDetail.cols!;
@@ -1388,6 +1552,7 @@ export function App() {
                 onSceneOverlay={setSceneOverlay}
               />
             </aside>
+            {divider("tree")}
             <section className="scene-stage" aria-label="Explorer 3D">
               {shellMode === "generate" ? (
                 <InspectionDataSource
@@ -1398,13 +1563,14 @@ export function App() {
                   state={inspectionState}
                 />
               ) : null}
-              {viewMode === "explorer" ? (
+              {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" ? (
                 <VisualizationLegend
+                  matrixScale={viewMode === "explorer" ? matrix?.scale : undefined}
                   encoding={encoding}
                   dataSide={dataSide}
                   overlay={sceneOverlay}
                   deltaAvailable={displayed?.deltaAvailable ?? false}
-                  lod={explorerEffectiveLod}
+                  lod={viewMode === "explorer" ? explorerEffectiveLod : 1}
                   overflow={false}
                 />
               ) : null}
@@ -1422,6 +1588,10 @@ export function App() {
                 sideB={pair?.b ?? null}
                 dataSide={dataSide}
                 viewMode={viewMode}
+                encoding={encoding}
+                snapA={snapAView}
+                snapB={snapBView}
+                deltaAvailable={displayed?.deltaAvailable ?? false}
                 explorer={viewMode === "explorer" ? {
                   lod: explorerLod,
                   expandedLayer: explorerBlock,
@@ -1436,18 +1606,12 @@ export function App() {
                   snapA: snapAView,
                   snapB: snapBView,
                   embeddingRow,
-                  inspectPositionA: inspectPosA,
-                  inspectPositionB: inspectPosB,
+                  matrix,
                   matrixPickedFlat,
                   onMatrixPick: (flat) => {
                     setMatrixPickedFlat(flat);
                   },
-                  onPickTerm: (i) => {
-                    setTraceTermIndex(i);
-                    setExplorerDetail((d) => (d?.mode === "operation" ? { ...d, termIndex: i } : d));
-                  },
-                  matrixWeightA,
-                  matrixWeightB,
+                  onPickTerm: pickOperationTerm,
                   matrixWeightShape,
                   linkMode,
                   encoding,
@@ -1481,6 +1645,7 @@ export function App() {
                 {!result?.ok && shellMode === "compare" && <button onClick={runCompare}>Run</button>}
               </div>}
             </section>
+            {divider("inspector")}
             <aside className="gc-explorer-inspector-col" aria-label="Component inspector">
               {shellMode === "generate" ? (
                 <InspectionDataSource
@@ -1500,21 +1665,27 @@ export function App() {
                   </div>
                   {selection && selDetail ? (
                     <>
-                      <p className="gc-inspector-meta">
-                        x(A)={selDetail.xA.toFixed(4)}
-                        {Number.isFinite(selDetail.xB) ? ` · x(B)=${selDetail.xB.toFixed(4)} · Δx=${selDetail.dx.toFixed(4)}` : " · B N/A"}
+                      <p className="gc-inspector-meta" data-testid="fibers-activation">
+                        Position A {Number.isFinite(selDetail.xA) ? inspectPosA : "N/A"} · B {Number.isFinite(selDetail.xB) ? inspectPosB : "N/A"} · Activation A={Number.isFinite(selDetail.xA) ? formatInspectScalar(selDetail.xA) : "N/A"}
+                        {` · Activation B=${Number.isFinite(selDetail.xB) ? formatInspectScalar(selDetail.xB) : "N/A"} · Δ=${Number.isFinite(selDetail.dx) ? formatInspectScalar(selDetail.dx) : "N/A"}`}
                       </p>
-                      <h4>Incoming</h4>
-                      {selDetail.incoming.slice(0, 8).map((e) => (
-                        <RankRow key={`in-${e.L}-${e.i}`} label={`L${e.L} : ${e.i}`} value={e.s} max={inMax} tone="cyan" />
-                      ))}
-                      <h4>Outgoing</h4>
-                      {selDetail.outgoing.slice(0, 8).map((e) => (
-                        <RankRow key={`out-${e.L}-${e.j}`} label={`L${e.L} : ${e.j}`} value={e.s} max={outMax} tone="amber" />
-                      ))}
+                      {sensView && selDetail.incoming.length + selDetail.outgoing.length > 0 ? (
+                        <>
+                          <h4>Incoming</h4>
+                          {selDetail.incoming.slice(0, 8).map((e) => (
+                            <RankRow key={`in-${e.L}-${e.i}`} label={`L${e.L} : ${e.i}`} value={e.s} max={inMax} tone="cyan" />
+                          ))}
+                          <h4>Outgoing</h4>
+                          {selDetail.outgoing.slice(0, 8).map((e) => (
+                            <RankRow key={`out-${e.L}-${e.j}`} label={`L${e.L} : ${e.j}`} value={e.s} max={outMax} tone="amber" />
+                          ))}
+                        </>
+                      ) : (
+                        <p className="gc-inspector-meta">Sensitivity ranks appear after Compute sensitivity.</p>
+                      )}
                     </>
                   ) : (
-                    <p className="gc-inspector-meta">Pick a residual on the LOD1 panels, or use Jump to. Sensitivity is not a weight.</p>
+                    <p className="gc-inspector-meta">{selection ? "Activation unavailable for this token." : "Pick a residual on the LOD1 panels, or use Jump to. Sensitivity is not a weight."}</p>
                   )}
                 </div>
               ) : null}
@@ -1644,6 +1815,7 @@ export function App() {
               ) : null}
               <div data-testid="address" data-owner={explorerNodeId} data-mode={explorerDetail?.mode??"structure"} data-frame-id={displayed?.frameId ?? ""}>
                 {explorerDetail && <strong>{explorerDetail.matrixSource==="weight"?"Weights":"Activations"} · {explorerDetail.ownerId}</strong>}
+                {pendingOperation && <p role="status">Updating component {pendingOperation.outputIndex}; showing previous component {op?.outputIndex}.</p>}
                 {operationTrace && <p data-testid="nav-result">{(dataSide === "diff" && operationTraceB
                   ? operationTraceB.resultValue - operationTrace.resultValue : operationTrace.resultValue).toPrecision(9)}</p>}
                 {explorerDetail?.tensor?.t != null && <span>H{explorerDetail.tensor.head} t{explorerDetail.tensor.t}
@@ -1679,19 +1851,23 @@ export function App() {
                   setAttHead(h);
                 }}
                 onExplainIndex={(i,col)=>explainPickedValue(stage===8&&!explorerDetail?explorerHead*(activePosition+1)+i:i,col)}
-                onOpenMatrix={()=>openMatrixDetail()}
+                onOpenMatrix={canOpenMatrix ? () => openMatrixDetail() : undefined}
+                operationPickedIndex={requestedOp?.tensor && requestedOp.outputIndex != null ? (requestedOp.tensor.stage === 7 || requestedOp.tensor.stage === 8 ? (requestedOp.tensor.head ?? 0) * (visiblePosition + 1) + requestedOp.outputIndex : requestedOp.outputIndex) : null}
+                onPickOperationIndex={op ? pickOperationOutput : undefined}
                 matrixPickedFlat={matrixPickedFlat}
+                activationMatrixCols={explorerDetail?.mode === "matrix" && explorerDetail.matrixSource === "activation" ? explorerDetail.cols : null}
+                onPickActivationMatrix={setMatrixPickedFlat}
                 matrixShape={(result?.ok || generateLive) && explorerDetail?.tensor?.layer!==-1?matrixWeightShape:null}
+                matrix={matrix}
                 matrixValues={matrixWeightA}
                 operationTrace={operationTrace}
                 operationTraceB={operationTraceB}
                 operationLoading={operationLoading}
                 operationError={operationError}
                 traceTermIndex={traceTermIndex}
-                onTraceTermIndex={(i) => {
-                  setTraceTermIndex(i);
-                  setExplorerDetail((d) => (d?.mode === "operation" ? { ...d, termIndex: i } : d));
-                }}
+                onTraceTermIndex={pickOperationTerm}
+                selection={selection}
+                deltaAvailable={displayed?.deltaAvailable ?? false}
               />
               </>
               ) : null}

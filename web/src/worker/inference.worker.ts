@@ -192,9 +192,11 @@ function ensureGenerationBridge(): GenerationBridge {
   return generationBridge;
 }
 
+let assetBase = new URL("/", self.location.origin).href;
+
 async function loadModule(): Promise<GlassModule> {
-  const scriptUrl = new URL(`/wasm/glass-cortex.js?v=${WASM_CACHE_BUST}`, self.location.origin).href;
-  const wasmUrl = new URL(`/wasm/glass-cortex.wasm?v=${WASM_CACHE_BUST}`, self.location.origin).href;
+  const scriptUrl = new URL(`wasm/glass-cortex.js?v=${WASM_CACHE_BUST}`, assetBase).href;
+  const wasmUrl = new URL(`wasm/glass-cortex.wasm?v=${WASM_CACHE_BUST}`, assetBase).href;
   const imported = await import(/* @vite-ignore */ scriptUrl);
   const create = (imported.default ?? imported.createGlassCortexModule) as (opts?: {
     locateFile?: (p: string) => string;
@@ -819,8 +821,8 @@ async function runFibersPipeline(
 async function ensureEngine() {
   if (mod) return;
   mod = await loadModule();
-  const modelUrl = new URL("/models/stories260K/stories260K.bin", self.location.origin);
-  const tokUrl = new URL("/models/stories260K/tok512.bin", self.location.origin);
+  const modelUrl = new URL("models/stories260K/stories260K.bin", assetBase);
+  const tokUrl = new URL("models/stories260K/tok512.bin", assetBase);
   const [modelBuf, tokBuf] = await Promise.all([
     fetch(modelUrl).then((r) => {
       if (!r.ok) throw new Error(`model fetch failed: ${r.status}`);
@@ -1519,6 +1521,7 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
       return;
     }
     if (msg.type === "init") {
+      if (msg.assetBase) assetBase = msg.assetBase;
       await ensureEngine();
       const cat = mod!.getTensorCatalog();
       const out: WorkerOut = {
