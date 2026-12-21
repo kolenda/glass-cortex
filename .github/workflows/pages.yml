@@ -1,0 +1,57 @@
+name: Pages build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 --branch 4.0.10 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 4.0.10
+          "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.10
+      - name: Build WASM
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -S engine -B build-wasm -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-wasm --parallel
+          mkdir -p public/wasm
+          cp build-wasm/glass-cortex.{js,wasm} public/wasm/
+      - name: Fetch and validate model and tokenizer
+        run: python3 tools/model.py --fetch
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Run unit tests
+        working-directory: web
+        run: npm run test:unit
+      - name: Build production site
+        working-directory: web
+        run: npm run build -- --base=/glass-cortex/
+      - name: Verify site artifacts
+        run: |
+          test -s web/dist/index.html
+          test -s web/dist/wasm/glass-cortex.js
+          test -s web/dist/wasm/glass-cortex.wasm
+          test -s web/dist/models/stories260K/stories260K.bin
+          test -s web/dist/models/stories260K/tok512.bin
+          compgen -G 'web/dist/assets/inference.worker-*.js' > /dev/null
+          grep -q '/glass-cortex/assets/' web/dist/index.html
+      - name: Prepare Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
