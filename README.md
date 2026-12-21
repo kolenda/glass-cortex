@@ -33,4 +33,4 @@ ctest --test-dir build -C Release --output-on-failure
 
 - [karpathy/llama2.c](https://github.com/karpathy/llama2.c/tree/350e04fe35433e6d2941dce5a1f53308f87058eb): vendored code and its original [MIT license](third_party/llama2.c/LICENSE).
 - [karpathy/tinyllamas](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K): Stories260K and tok512, pinned to a revision in `tools/model.py` and downloaded separately.
-- The upstream license covers the vendored code. Choose a license for the original project before any public release.
+- Original GlassCortex code is available under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for other components and browser distribution licenses.

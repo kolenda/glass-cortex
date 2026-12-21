@@ -48,6 +48,8 @@ jobs:
       - name: Verify site artifacts
         run: |
           test -s web/dist/index.html
+          cmp LICENSE web/dist/LICENSE
+          cmp THIRD_PARTY_NOTICES.md web/dist/THIRD_PARTY_NOTICES.md
           test -s web/dist/wasm/glass-cortex.js
           test -s web/dist/wasm/glass-cortex.wasm
           test -s web/dist/models/stories260K/stories260K.bin
