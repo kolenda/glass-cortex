@@ -3,7 +3,6 @@ import { useEffect } from "react";
 import { PerspectiveCamera, Vector3 } from "three";
 import { sceneFocus } from "./layoutRuntime";
 
-const _t = new Vector3();
 const _dir = new Vector3();
 
 export function CameraExportBridge() {

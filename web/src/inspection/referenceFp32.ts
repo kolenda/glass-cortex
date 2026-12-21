@@ -87,7 +87,6 @@ export function refHeadOutputSum(
   w: number,
   p: number,
   vAtT: (t: number) => number,
-  d: number,
 ): { terms: number[]; prefixes: number[]; sum: number } {
   const terms: number[] = [];
   const prefixes: number[] = [0];

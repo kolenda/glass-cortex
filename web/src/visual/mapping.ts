@@ -1,4 +1,3 @@
-import { Vector3 } from "three";
 import { dimWorld, fiberControl } from "../scene/layoutRuntime";
 import type { RunResult } from "../worker/types";
 import type { FiberEdge } from "../sensitivity";

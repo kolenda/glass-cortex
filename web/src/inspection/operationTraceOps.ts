@@ -7,11 +7,9 @@ import {
   kvHeadForQueryHead,
   readScalar,
   type EvalContext,
-  type KvSliceReader,
   type TensorRef,
-  type WeightTileReader,
 } from "./tensorResolver";
-import type { OperationTrace, TraceOperand, TraceProvenance, TraceServices, TraceStep } from "./operationTrace";
+import type { OperationTrace, TraceOperand, TraceServices, TraceStep } from "./operationTrace";
 import type { PositionSnapshot, SessionInfo } from "./types";
 import { GC_WEIGHT_TOKEN_EMBED, GC_WEIGHT_W1, GC_WEIGHT_W2, GC_WEIGHT_W3, GC_WEIGHT_WK, GC_WEIGHT_WO, GC_WEIGHT_WQ, GC_WEIGHT_WV } from "./types";
 
@@ -24,7 +22,7 @@ export function physicalKvIndex(flatQueryIndex: number): number {
   return kvHeadForQueryHead(h) * HEAD + d;
 }
 
-function withPrecision(captured: number | null, reconstructed: number, ref: TensorRef): OperationTrace["precision"] {
+function withPrecision(captured: number | null, reconstructed: number): OperationTrace["precision"] {
   if (captured == null) return undefined;
   const absErr = Math.abs(f32(captured) - reconstructed);
   return { absErr, relErr: absErr / Math.max(1e-12, Math.abs(captured)) };
@@ -80,7 +78,7 @@ export function linearRowTrace(
     terms,
     prefixes,
     series: { x: xCopy, w: wCopy },
-    precision: withPrecision(captured, sum, { layer, stage: outStage, index: capIdx }),
+    precision: withPrecision(captured, sum),
   };
 }
 
@@ -132,7 +130,7 @@ export function headOutputTrace(snap: PositionSnapshot, layer: number, flatIndex
     steps: [],
     terms,
     prefixes,
-    precision: withPrecision(captured, sum, { layer, stage: 9, index: flatIndex }),
+    precision: withPrecision(captured, sum),
   };
 }
 
@@ -157,7 +155,7 @@ export function rmsnormTrace(snap: PositionSnapshot, layer: number, stage: numbe
     reconstructed: y,
     operands: [{ label: `x[${outIndex}]`, ref: { layer: inputLayer, stage: inputStage, index: outIndex }, value: x[outIndex], provenance: "Captured" }],
     steps: [{ operator: "rmsnorm", label: `ss=${ss}, r=${r}`, value: r, provenance: "Derived" }],
-    precision: withPrecision(captured, y, { layer, stage, index: outIndex }),
+    precision: withPrecision(captured, y),
   };
 }
 
@@ -199,7 +197,7 @@ export function rotatePairTrace(
       { label: `b[d=${d0 + 1}]`, ref: { layer, stage: preStage, index: base + 1 }, value: b, provenance: "Captured" },
     ],
     steps: [{ operator: "rotatePair", label: `θ=${theta}`, provenance: "Derived" }],
-    precision: withPrecision(captured, reconstructed, { layer, stage: postStage, index: flatIndex }),
+    precision: withPrecision(captured, reconstructed),
   };
 }
 
@@ -235,7 +233,7 @@ export function scoreAtTrace(snap: PositionSnapshot, layer: number, flatIndex: n
     steps: [],
     terms,
     prefixes,
-    precision: withPrecision(captured, reconstructed, { layer, stage: 7, index: flatIndex }),
+    precision: withPrecision(captured, reconstructed),
   };
 }
 
@@ -267,7 +265,7 @@ export function softmaxAtTrace(snap: PositionSnapshot, layer: number, flatIndex:
     reconstructed,
     operands: [{ label: `score[h=${h},t=${t}]`, ref: { layer, stage: 7, index: flatIndex }, value: row[t], provenance: "Captured" }],
     steps: [{ operator: "softmax", label: `denom=${denom}`, value: denom, provenance: "Derived" }],
-    precision: withPrecision(captured, reconstructed, { layer, stage: 8, index: flatIndex }),
+    precision: withPrecision(captured, reconstructed),
   };
 }
 
@@ -291,7 +289,7 @@ export function addTrace(snap: PositionSnapshot, layer: number, stage: number, i
       { label: "branch", ref: { layer, stage: bStage, index }, value: b, provenance: "Captured" },
     ],
     steps: [{ operator: "add", label: "sum", value: reconstructed, provenance: "Derived" }],
-    precision: withPrecision(captured, reconstructed, { layer, stage, index }),
+    precision: withPrecision(captured, reconstructed),
   };
 }
 
@@ -335,7 +333,7 @@ export function swigluTrace(snap: PositionSnapshot, layer: number, index: number
       { label: "up", ref: { layer, stage: 14, index }, value: up, provenance: "Captured" },
     ],
     steps: [{ operator: "multiply", label: "SiLU·Up", value: reconstructed, provenance: "Derived" }],
-    precision: withPrecision(captured, reconstructed, { layer, stage: 15, index }),
+    precision: withPrecision(captured, reconstructed),
   };
 }
 
@@ -391,7 +389,7 @@ export function logitTrace(snap: PositionSnapshot, logitId: number, services: Tr
     terms,
     prefixes,
     series: { x: x.slice(), w: Float32Array.from(wTile) },
-    precision: withPrecision(captured, sum, { layer: -1, stage: 19, index: logitId }),
+    precision: withPrecision(captured, sum),
   };
 }
 

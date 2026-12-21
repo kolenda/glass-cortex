@@ -40,7 +40,7 @@ import { analyzeDifferences, linearPairCount } from "../inspection/differences";
 import type { KvSliceReader, WeightTileReader } from "../inspection/tensorResolver";
 import { SENS_FLOATS } from "../sensitivity";
 import type { CompareRequest, WorkerIn, WorkerOut, RunResult } from "./types";
-import { createGenerationBridge, isGenCommand, type GenerationBridge } from "./generationBridge.ts";
+import { createGenerationBridge, isGenCommand, type GenerationBridge, type GenBridgeMod } from "./generationBridge.ts";
 
 type TensorDescEmbind = {
   stage: number;
@@ -52,8 +52,7 @@ type TensorDescEmbind = {
   rank: number;
 };
 
-type GlassModule = {
-  HEAPU8: Uint8Array;
+interface GlassModule extends GenBridgeMod {
   _malloc: (n: number) => number;
   _free: (p: number) => void;
   initEngine: (mPtr: number, mLen: number, tPtr: number, tLen: number) => string;
@@ -91,7 +90,6 @@ type GlassModule = {
     descriptors: TensorDescEmbind[] | EmbindVec<TensorDescEmbind>;
     error: string;
   };
-  closeSession: (sessionId: number) => void;
   startSensitivity: (ids: EmbindVectorInt) => { sensitivity: number[]; error: string };
   startSensitivityBlocks: (ids: EmbindVectorInt, blocks: EmbindVectorFloat) => {
     sensitivity: number[];
@@ -127,14 +125,11 @@ type GlassModule = {
   ) => { data: number[]; rows: number; cols: number; error: string };
   fp32Op: (op: string, a: number, b: number) => number;
   shutdownEngine: () => void;
-};
+}
 
 let mod: GlassModule | null = null;
 let heldSessionA: number | null = null;
 let heldSessionB: number | null = null;
-function captureKey(sessionId: number, position: number) {
-  return `${sessionId}:${position}`;
-}
 
 function normalizeIds(ids: number[] | string | ArrayLike<number>): number[] {
   if (typeof ids === "string") {
@@ -147,7 +142,6 @@ function normalizeIds(ids: number[] | string | ArrayLike<number>): number[] {
 }
 
 
-let activeRunId = 0;
 let cancelRunId: number | null = null;
 let analysisGen = 0;
 let fibersCancelRunId: number | null = null;
@@ -182,7 +176,7 @@ let workerInbox: Promise<void> = Promise.resolve();
 function ensureGenerationBridge(): GenerationBridge {
   if (!generationBridge) {
     generationBridge = createGenerationBridge({
-      mod: mod! as Parameters<typeof createGenerationBridge>[0]["mod"],
+      mod: mod!,
       post: (out) => self.postMessage(out),
       yieldToEventLoop: yieldToWorker,
       isSensitivityActive: () => fibersRunning,
@@ -1541,7 +1535,6 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
       analysisGen += 1;
       await ensureEngine();
       const req = msg as CompareRequest;
-      activeRunId = req.runId;
       cancelRunId = null;
       fibersCancelRunId = null;
       const progress = (message: string, fraction?: number) => {

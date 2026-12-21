@@ -40,13 +40,6 @@ function colorFor(c: ComponentVisual, baseHex: string): Color {
   return _color.offsetHSL(0, 0, mag * 0.15);
 }
 
-function layoutKey(components: ComponentVisual[]): string {
-  if (components.length === 0) return "0";
-  const a = components[0];
-  const b = components[components.length - 1];
-  return `${components.length}:${a.layer}:${a.dim}:${a.position.join(",")}:${b.position.join(",")}`;
-}
-
 export function ComponentField({
   components,
   onSelect,
@@ -64,7 +57,6 @@ export function ComponentField({
   useEffect(() => { if (!hoverEnabled) setHover(null); }, [hoverEnabled]);
   const coreRef = useRef<InstancedMesh>(null);
   const glowRef = useRef<InstancedMesh>(null);
-  const layoutRef = useRef<string>("");
   const coreGeo = useMemo(() => new SphereGeometry(1, 10, 10), []);
   const glowGeo = useMemo(() => new SphereGeometry(1, 8, 8), []);
   const coreMat = useMemo(
@@ -90,9 +82,6 @@ export function ComponentField({
     core.count = components.length;
     glow.count = components.length;
     const n = getRenderSettings().nodes;
-    const key = layoutKey(components);
-    const rewriteLayout = layoutRef.current !== key;
-    layoutRef.current = key;
     for (let k = 0; k < components.length; k++) {
       const c = components[k];
       const col = colorFor(c, n.baseColor);

@@ -447,7 +447,6 @@ export function ExplorerScene3D({
   lod,
   expandedLayer,
   selectedNodeId,
-  onSelectNode,
   highlightLayer,
   dataSide,
   detail,

@@ -168,7 +168,7 @@ export function captureExplorerCamera(
 }
 
 export function applyExplorerCamera(
-  camera: THREE.PerspectiveCamera,
+  camera: PerspectiveCamera,
   controls: { target: { set: (x: number, y: number, z: number) => void } } | null,
   snap: ExplorerCameraSnap,
 ) {

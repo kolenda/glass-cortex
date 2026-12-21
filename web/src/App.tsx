@@ -1,7 +1,7 @@
 import { matrixDisplay } from "./inspection/matrixDisplay";
 import { assetBaseUrl } from "./assetUrl";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import type { CompareResponse, WorkerOut } from "./worker/types";
+import type { CompareResponse, WorkerIn, WorkerOut } from "./worker/types";
 import InferenceWorker from "./worker/inference.worker?worker";
 import { createTimelineController, type TimelineController } from "./generation/timelineController";
 import {
@@ -63,7 +63,6 @@ const model = buildModelGraph();
 const DEFAULT_A = "The dog runs";
 const DEFAULT_B = "The cat runs";
 
-type SideResult = NonNullable<CompareResponse["a"]>;
 
 function RankRow({
   label,
@@ -105,7 +104,6 @@ export function App() {
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [maxSeq, setMaxSeq] = useState(512);
   const [result, setResult] = useState<CompareResponse | null>(null);
   const [snapA, setSnapA] = useState<PositionSnapshot | null>(null);
   const [snapB, setSnapB] = useState<PositionSnapshot | null>(null);
@@ -236,7 +234,6 @@ export function App() {
       const msg = ev.data;
       for (const fn of listeners) fn(msg as unknown as Record<string, unknown>);
       if (msg.type === "ready") {
-        setMaxSeq(msg.maxSeqLen);
         setLoading(false);
         return;
       }
@@ -840,22 +837,23 @@ export function App() {
   }, [positionB, result?.ok, result?.runId, result?.sessionIdB, shellMode]);
 
   useEffect(() => {
+    if (!workerRef.current) return;
     const w = workerRef.current;
-    if (!w) return;
     const nextId = () => ++reqId.current;
-    const post = (msg: WorkerOut, expect: WorkerOut["type"]): Promise<WorkerOut> =>
-      new Promise((resolve) => {
-        const requestId = "requestId" in msg && msg.requestId ? msg.requestId : nextId();
-        (msg as { requestId: number }).requestId = requestId;
+    type Request = Extract<WorkerIn, { type: WorkerOut["type"]; requestId: number }>;
+    function post<T extends Request["type"]>(msg: Request & { type: T }): Promise<Extract<WorkerOut, { type: T }>>;
+    function post(msg: Request): Promise<WorkerOut> {
+      return new Promise((resolve) => {
         const onMsg = (ev: MessageEvent<WorkerOut>) => {
           const m = ev.data;
-          if (m.type !== expect || ("requestId" in m && m.requestId !== requestId)) return;
+          if (m.type !== msg.type || m.requestId !== msg.requestId) return;
           w.removeEventListener("message", onMsg);
           resolve(m);
         };
         w.addEventListener("message", onMsg);
         w.postMessage(msg);
       });
+    }
 
     (window as unknown as { __gcInspectHarness?: Record<string, unknown> }).__gcInspectHarness = {
       runId: () => result?.runId ?? 0,
@@ -869,35 +867,29 @@ export function App() {
         side?: "A" | "B";
         runId?: number;
       }) =>
-        post(
-          {
-            type: "inspectOperation",
-            requestId: 0,
-            runId: p.runId ?? result?.runId ?? 0,
-            revision: 0,
-            sessionId: p.sessionId,
-            position: p.position,
-            layer: p.layer,
-            stage: p.stage,
-            outputIndex: p.outputIndex,
-            side: p.side ?? "A",
-          },
-          "inspectOperation",
-        ).then((m) => {
+        post({
+          type: "inspectOperation",
+          requestId: nextId(),
+          runId: p.runId ?? result?.runId ?? 0,
+          revision: 0,
+          sessionId: p.sessionId,
+          position: p.position,
+          layer: p.layer,
+          stage: p.stage,
+          outputIndex: p.outputIndex,
+          side: p.side ?? "A",
+        }).then((m) => {
           if (!m.ok || !m.trace) throw new Error(m.error ?? "inspectOperation failed");
           return m.trace;
         }),
       capture: (p: { sessionId: number; position: number; runId?: number }) =>
-        post(
-          {
-            type: "capturePosition",
-            requestId: 0,
-            runId: p.runId ?? result?.runId ?? 0,
-            sessionId: p.sessionId,
-            position: p.position,
-          },
-          "capturePosition",
-        ).then((m) => {
+        post({
+          type: "capturePosition",
+          requestId: nextId(),
+          runId: p.runId ?? result?.runId ?? 0,
+          sessionId: p.sessionId,
+          position: p.position,
+        }).then((m) => {
           if (!m.ok || !m.snapshot) throw new Error(m.error ?? "capture failed");
           return m.snapshot;
         }),
@@ -911,24 +903,21 @@ export function App() {
         sessionId: number;
         runId?: number;
       }) =>
-        post(
-          {
-            type: "inspectTensor",
-            requestId: 0,
-            runId: p.runId ?? result?.runId ?? 0,
-            revision: 0,
-            sessionId: p.sessionId,
-            position: 0,
-            queryPosition: 0,
-            weightId: p.weightId,
-            layer: p.layer ?? 0,
-            r0: p.r0,
-            r1: p.r1,
-            c0: p.c0,
-            c1: p.c1,
-          },
-          "inspectTensor",
-        ).then((m) => {
+        post({
+          type: "inspectTensor",
+          requestId: nextId(),
+          runId: p.runId ?? result?.runId ?? 0,
+          revision: 0,
+          sessionId: p.sessionId,
+          position: 0,
+          queryPosition: 0,
+          weightId: p.weightId,
+          layer: p.layer ?? 0,
+          r0: p.r0,
+          r1: p.r1,
+          c0: p.c0,
+          c1: p.c1,
+        }).then((m) => {
           if (!m.ok || !m.data) throw new Error(m.error ?? "readWeight failed");
           return { rows: m.rows ?? 0, cols: m.cols ?? 0, data: m.data };
         }),
@@ -942,36 +931,29 @@ export function App() {
         queryPosition: number;
         runId?: number;
       }) =>
-        post(
-          {
-            type: "inspectTensor",
-            requestId: 0,
-            runId: p.runId ?? result?.runId ?? 0,
-            revision: 0,
-            sessionId: p.sessionId,
-            position: p.queryPosition,
-            queryPosition: p.queryPosition,
-            layer: p.layer,
-            kvKind: p.kind,
-            kvHead: p.kvHead,
-            t0: p.t0,
-            t1: p.t1,
-          },
-          "inspectTensor",
-        ).then((m) => {
+        post({
+          type: "inspectTensor",
+          requestId: nextId(),
+          runId: p.runId ?? result?.runId ?? 0,
+          revision: 0,
+          sessionId: p.sessionId,
+          position: p.queryPosition,
+          queryPosition: p.queryPosition,
+          layer: p.layer,
+          kvKind: p.kind,
+          kvHead: p.kvHead,
+          t0: p.t0,
+          t1: p.t1,
+        }).then((m) => {
           if (!m.ok || !m.data) throw new Error(m.error ?? "readKv failed");
           return m.data;
         }),
       runOperationsVerify: (runId?: number) =>
-        post(
-          {
-            type: "runOperationsVerify",
-            requestId: 0,
-            runId: runId ?? result?.runId ?? 0,
-          },
-          "runOperationsVerify",
-        ).then((m) => {
-          if (m.type !== "runOperationsVerify") throw new Error("unexpected worker response");
+        post({
+          type: "runOperationsVerify",
+          requestId: nextId(),
+          runId: runId ?? result?.runId ?? 0,
+        }).then((m) => {
           if (!m.report && m.error) throw new Error(m.error);
           return m.report!;
         }),
@@ -987,24 +969,20 @@ export function App() {
         limit?: number;
         runId?: number;
       }) =>
-        post(
-          {
-            type: "analyzeDifferences",
-            requestId: 0,
-            runId: p.runId ?? result?.runId ?? 0,
-            sessionA: p.sessionA,
-            sessionB: p.sessionB,
-            positionA: p.positionA,
-            positionB: p.positionB,
-            layer: p.layer,
-            stage: p.stage,
-            metrics: p.metrics,
-            filters: p.filters,
-            limit: p.limit,
-          },
-          "analyzeDifferences",
-        ).then((m) => {
-          if (m.type !== "analyzeDifferences") throw new Error("unexpected worker response");
+        post({
+          type: "analyzeDifferences",
+          requestId: nextId(),
+          runId: p.runId ?? result?.runId ?? 0,
+          sessionA: p.sessionA,
+          sessionB: p.sessionB,
+          positionA: p.positionA,
+          positionB: p.positionB,
+          layer: p.layer,
+          stage: p.stage,
+          metrics: p.metrics,
+          filters: p.filters,
+          limit: p.limit,
+        }).then((m) => {
           if (!m.ok || !m.report) throw new Error(m.error ?? "analyzeDifferences failed");
           return m.report;
         }),

@@ -1,5 +1,4 @@
 import type { FiberEdge } from "../sensitivity";
-import type { DataSide, SceneSelection } from "../scene/sceneTypes";
 
 export type VisualRole = "background" | "normal" | "incoming" | "outgoing" | "selected";
 

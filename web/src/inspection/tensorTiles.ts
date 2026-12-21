@@ -15,7 +15,6 @@ export type TensorTile = {
 
 function tileStats(
   values: Float32Array,
-  rows: number,
   cols: number,
   r0: number,
   r1: number,
@@ -52,7 +51,7 @@ export function tilesAtBlockSize(
     const r1 = Math.min(rows, r0 + blockRows);
     for (let c0 = 0; c0 < cols; c0 += blockCols) {
       const c1 = Math.min(cols, c0 + blockCols);
-      const st = tileStats(values, rows, cols, r0, r1, c0, c1);
+      const st = tileStats(values, cols, r0, r1, c0, c1);
       if (!st) continue;
       out.push({
         id: `${idPrefix}:${r0},${c0}`,
@@ -96,7 +95,7 @@ export function tilesForViewport(
   return tilesAtBlockSize(values, rows, cols, block, block);
 }
 
-export function flatIndex(rows: number, cols: number, r: number, c: number): number {
+export function flatIndex(_rows: number, cols: number, r: number, c: number): number {
   return r * cols + c;
 }
 
