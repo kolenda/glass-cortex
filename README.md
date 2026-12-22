@@ -7,6 +7,10 @@ Run a real language model directly in your browser,
 compare prompts and explore the computations behind
 each prediction.
 
+[**▶ Try the live demo**](https://kolenda.github.io/glass-cortex/)
+
+No installation or API key required.
+
 ![Fibers view showing activations and sensitivity connections](docs/images/fibers.png)
 
 ## Key features
@@ -51,9 +55,9 @@ npm ci
 npm run dev
 ```
 
-Open the planned demo at https://kolenda.github.io/glass-cortex/ once published, or use the local development URL printed by Vite. The model and tokenizer are downloaded separately and validated against pinned hashes. The build script puts the runtime in `public/wasm/`. On Linux, use the WASM build commands in the [Pages workflow](.github/workflows/pages.yml), then fetch the model and run the npm commands above.
+Open the local development URL printed by Vite. The model and tokenizer are downloaded separately and validated against pinned hashes. The build script puts the runtime in `public/wasm/`. On Linux, use the WASM build commands in the [Pages workflow](.github/workflows/pages.yml), then fetch the model and run the npm commands above.
 
-For a production build, run `npm run build` in `web/`, followed by `npm run preview` to serve it locally. For the planned GitHub Pages base path, use `npm run build -- --base=/glass-cortex/`. The intended demo address is `https://kolenda.github.io/glass-cortex/`; publication is pending.
+For a production build, run `npm run build` in `web/`, followed by `npm run preview` to serve it locally. For the GitHub Pages base path, use `npm run build -- --base=/glass-cortex/`.
 
 ## Testing
 
