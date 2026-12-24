@@ -1,0 +1,33 @@
+.gc-vocab { position:absolute; inset:0; z-index:5; background:#101c29; color:#e3edf6; padding:16px; flex-direction:column; min-height:0; font-size:13px; }
+.gc-vocab h2,.gc-vocab p { margin: 0 0 10px; }.gc-vocab-controls {display:flex; gap:16px; align-items:end; margin-bottom:12px; flex-wrap:wrap}.gc-vocab-controls label {display:flex; flex-direction:column; gap:4px}.gc-vocab input,.gc-vocab select {font-size:13px; padding:5px; background:#1b2b3b; color:white; border:1px solid #71869a}.gc-vocab-list {overflow:auto; flex:1; min-height:0}.gc-vocab-row {display:grid; grid-template-columns:55px minmax(100px,1fr) minmax(140px,1.3fr) 70px 95px 40px 40px; gap:8px; align-items:center; width:100%; min-width:600px; height:36px; box-sizing:border-box; padding:5px 8px; text-align:left; font-size:13px; font-variant-numeric:tabular-nums}.gc-vocab-heading {background:#263c50;font-weight:bold}.gc-vocab-list button {color:#e3edf6;background:#172a3a;border:0;border-bottom:1px solid #344a5d;cursor:pointer}.gc-vocab-list button.selected {outline:2px solid #f6cc66;outline-offset:-2px;background:#394b55}.gc-vocab-inspector {padding:10px;font-size:13px}.gc-vocab-inspector dl {display:grid;grid-template-columns:110px 1fr;gap:6px}.gc-vocab-inspector dt {color:#b4c6d6}.gc-vocab-inspector dd {margin:0;overflow-wrap:anywhere}.gc-vocab-token {font-size:20px;font-weight:bold;color:#8ce4db}.gc-vocab-inspector button {margin:3px}
+
+.gc-vocab-entry {display:flex;gap:8px;align-items:center;padding:8px;font-size:13px}.gc-vocab-entry button {font-size:13px}.scene-stage {position:relative}
+.gc-vocab-surface {display:inline-flex;gap:0;border:1px solid #5a7085;border-radius:4px;overflow:hidden}
+.gc-vocab-surface button {background:#1b2b3b;color:#e3edf6;border:0;padding:6px 12px;cursor:pointer;font-size:13px}
+.gc-vocab-surface button.active {background:#3d5a73;color:#fef08a}
+.gc-vocab-chrome {position:absolute;top:8px;left:8px;right:auto;max-width:min(620px,calc(100% - 16px));z-index:6;pointer-events:none;background:rgba(16,28,41,.92);border:1px solid #3d5a73;border-radius:8px;padding:6px 10px;font-size:12px;color:#e3edf6}
+.gc-vocab-chrome-head {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px;pointer-events:auto}
+.gc-vocab-chrome-controls {pointer-events:auto;margin-bottom:0}
+.gc-vocab-chrome input,.gc-vocab-chrome select {font-size:13px;padding:5px 8px;background:#1b2b3b;color:#e3edf6;border:1px solid #71869a;border-radius:4px}
+.gc-vocab-chrome input::placeholder {color:#8aa0b5}
+.gc-vocab-chrome button {background:#1b2b3b;color:#e3edf6;border:1px solid #5a7085;border-radius:4px;padding:5px 10px;cursor:pointer}
+.gc-vocab-legend {display:flex;flex-wrap:wrap;gap:6px 12px;margin-top:6px;font-size:11px;pointer-events:none}
+.gc-vocab-label-layer {position:absolute;inset:0;z-index:4;pointer-events:none;overflow:hidden}
+.gc-vocab-label {position:absolute;transform:translate(0,0);background:rgba(2,6,23,.86);color:#f8fafc;border:1px solid rgba(148,163,184,.35);border-radius:4px;padding:2px 6px;font:600 12px/1.25 ui-sans-serif,system-ui,sans-serif;white-space:pre;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;max-width:220px}
+.gc-vocab-label.selected {border-color:#fde68a;background:rgba(15,23,42,.9)}
+.gc-vocab-label-text,.gc-vocab-label-id {display:block}
+.gc-vocab-label-id {font-weight:500;font-size:11px;color:#cbd5e1}
+.gc-vocab-filter-note {color:#fbbf24;font-size:12px;margin:8px 0}
+.gc-vocab-legend span::before {content:"";display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:middle}
+.gc-vocab-legend .special::before {background:#c4b5fd}
+.gc-vocab-legend .byte::before {background:#fb923c}
+.gc-vocab-legend .normal::before {background:#38bdf8}
+.gc-vocab-legend .usage-a::before {background:#2dd4bf}
+.gc-vocab-legend .usage-b::before {background:#fbbf24}
+.gc-vocab-legend .usage-both::before {background:linear-gradient(135deg,#2dd4bf 50%,#fbbf24 50%)}
+.gc-vocab-legend .dim::before {background:#334155;opacity:.45}
+.gc-vocab-legend .dist-scale::before {background:#94a3b8}
+.gc-dist-chrome {max-width:min(520px,calc(100% - 16px));padding:5px 8px}
+.gc-dist-chrome .gc-vocab-chrome-head {margin-bottom:4px}
+.gc-dist-chrome .gc-vocab-legend {margin-top:4px}
+.gc-dist-pred {display:flex;flex-wrap:wrap;gap:6px 12px;margin-top:4px;font-size:11px;color:#fde68a;pointer-events:none}

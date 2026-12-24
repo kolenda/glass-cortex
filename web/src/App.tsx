@@ -1,3 +1,13 @@
+import { VocabularyPanel, VocabularyInspector, type VocabularyView } from "./io/VocabularyPanel";
+import { VocabularyExplorerChrome } from "./io/VocabularyExplorerChrome";
+import { VocabularyLabelOverlay } from "./io/VocabularyLabelOverlay";
+import { buildVocabularyUsage, filterVocabularyEntries } from "./io/vocabularyFilter";
+import { parseVocabulary, type VocabularyEntry } from "./io/vocabulary";
+import { RankingPanel } from "./io/RankingPanel";
+import { rankingFromSnapshot } from "./io/ranking";
+import { DistributionChrome } from "./io/DistributionChrome";
+import { buildDistributionField, distributionZRange, unionZRange, type DistStage, type DistView, type DistVisualScale } from "./io/distributionField";
+import { generatedFollowToken } from "./io/generatedToken";
 import { matrixDisplay } from "./inspection/matrixDisplay";
 import { assetBaseUrl } from "./assetUrl";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
@@ -29,6 +39,7 @@ import { NavigationCanvasRecorder } from "./navigation/NavigationCanvasRecorder"
 import { NavigationRecorderHud } from "./navigation/NavigationRecorderHud";
 import { buildSessionState } from "./navigation/navSessionState";
 import { renderSettingsStore } from "./render/renderSettingsStore";
+import { sceneStats } from "./render/sceneStats";
 import { TokenStrip } from "./inspection/TokenStrip";
 import { useInspection } from "./inspection/useInspection";
 import type { PositionSnapshot } from "./inspection/types";
@@ -119,6 +130,19 @@ export function App() {
     (window as unknown as { __gcExplorerDetail?: ExplorerDetailPath | null }).__gcExplorerDetail = explorerDetail;
   }, [explorerDetail]);
   const [matrixPickedFlat, setMatrixPickedFlat] = useState<number | null>(null);
+  const [vocabulary, setVocabulary] = useState<VocabularyEntry[] | null>(null);
+  const [vocabularyOpen, setVocabularyOpen] = useState(false);
+  const [vocabularyView, setVocabularyView] = useState<VocabularyView>({query:"",filter:"all",scroll:0,surface:"3d"});
+  const [vocabularyFitToken, setVocabularyFitToken] = useState(0);
+  const [vocabularyFocusId, setVocabularyFocusId] = useState<number | null>(null);
+  const [vocabularySelected, setVocabularySelected] = useState<number | null>(null);
+  const vocabularyRequest = useRef(0);
+  const [rankingCandidate, setRankingCandidate] = useState<number | null>(null);
+  const [rankingLimit, setRankingLimit] = useState(5);
+  const [distView, setDistView] = useState<DistView>("perspective");
+  const [distFitToken, setDistFitToken] = useState(0);
+  const [distFocusId, setDistFocusId] = useState<number | null>(null);
+  const [distVisualScale, setDistVisualScale] = useState<DistVisualScale>("linear");
   const [matrixWeightA, setMatrixWeightA] = useState<Float32Array | null>(null);
   const [matrixWeightShape, setMatrixWeightShape] = useState<{ rows: number; cols: number } | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("explorer");
@@ -133,6 +157,8 @@ export function App() {
   const resetCamera = useCallback(() => {
     setCameraReset((c) => c + 1);
     setExplorerFitToken((t) => t + 1);
+    setVocabularyFitToken((t) => t + 1);
+    setDistFitToken((t) => t + 1);
   }, []);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [fiberAnimate, setFiberAnimate] = useState(
@@ -178,6 +204,7 @@ export function App() {
   }, [explorerNodeId]);
 
   useEffect(() => {
+    setVocabulary(null);
     const w = new InferenceWorker();
     workerRef.current = w;
     const listeners = workerListenersRef.current;
@@ -235,7 +262,14 @@ export function App() {
       const msg = ev.data;
       for (const fn of listeners) fn(msg as unknown as Record<string, unknown>);
       if (msg.type === "ready") {
+        vocabularyRequest.current = ++reqId.current;
+        w.postMessage({type:"vocabulary",requestId:vocabularyRequest.current,model:"stories260K",assetVersion:"tok512-v1"} satisfies WorkerIn);
         setLoading(false);
+        return;
+      }
+      if (msg.type === "vocabulary") {
+        if (msg.requestId !== vocabularyRequest.current || msg.model !== "stories260K" || msg.assetVersion !== "tok512-v1") return;
+        try { setVocabulary(msg.ok && msg.data ? parseVocabulary(msg.data) : null); } catch { setVocabulary(null); }
         return;
       }
       if (msg.type === "progress") {
@@ -372,12 +406,62 @@ export function App() {
     [dispatchTimeline, generateLive, pickToken, timelineSnap.sides],
   );
   const displayed = inspectionState.displayed;
+  function vocabularyPromptIds(side: "A" | "B"): readonly number[] | null {
+    const frame = displayed?.[side];
+    const source = frame?.source;
+    if (!source) return null;
+    if (source.kind === "compare") return frame.prefixIds;
+    const view = timelineSnap.sides[side];
+    if (!view || timelineSnap.runId !== source.runId || view.branchId !== source.branchId) return null;
+    const prompt = view.chips.filter(chip => chip.position < view.promptLength);
+    return prompt.length === view.promptLength ? prompt.map(chip => chip.tokenId) : null;
+  }
+  const vocabularyIdsA = vocabularyPromptIds("A"), vocabularyIdsB = vocabularyPromptIds("B");
+  const vocabulary3dActive = vocabularyOpen && vocabularyView.surface === "3d";
+  const distStage: DistStage | null =
+    explorerNodeId === "output/logits" ? "logit" :
+    explorerNodeId === "output/softmax" ? "softmax" :
+    explorerNodeId === "output/prediction" ? "prediction" : null;
+  const dist3dActive = !vocabularyOpen && viewMode === "explorer" && distStage != null;
+  const vocabUsageForFocus = useMemo(() => buildVocabularyUsage(vocabularyIdsA, vocabularyIdsB), [vocabularyIdsA, vocabularyIdsB]);
   const liveScene = sceneFromFrame(displayed);
   const useLiveFrame = generateLive || (shellMode === "compare" && !!displayed?.A.snapshot);
   const snapAView = useLiveFrame ? liveScene.snapA : snapA;
   const snapBView = useLiveFrame ? liveScene.snapB : snapB;
   const inspectPosA = useLiveFrame ? liveScene.positionA : positionA;
   const inspectPosB = useLiveFrame ? liveScene.positionB : positionB;
+  const rankingA = useMemo(() => rankingFromSnapshot(snapAView), [snapAView]);
+  const rankingB = useMemo(() => rankingFromSnapshot(snapBView), [snapBView]);
+  const distField = useMemo(
+    () => distStage
+      ? buildDistributionField(distStage, dataSide, rankingA, rankingB, displayed?.deltaAvailable ?? false, rankingLimit, distVisualScale)
+      : null,
+    [distStage, dataSide, rankingA, rankingB, displayed?.deltaAvailable, rankingLimit, distVisualScale],
+  );
+  const distFitRange = useMemo(() => {
+    if (!distStage) return { minZ: 0, maxZ: 0 };
+    if (dataSide === "diff") return distributionZRange(distField?.heights);
+    const a = buildDistributionField(distStage, "A", rankingA, rankingB, displayed?.deltaAvailable ?? false, rankingLimit, distVisualScale);
+    const b = buildDistributionField(distStage, "B", rankingA, rankingB, displayed?.deltaAvailable ?? false, rankingLimit, distVisualScale);
+    return unionZRange(distributionZRange(a.heights), distributionZRange(b.heights));
+  }, [distStage, dataSide, distField, rankingA, rankingB, displayed?.deltaAvailable, rankingLimit, distVisualScale]);
+  const generateSelectedId = useMemo(() => {
+    const side = dataSide === "B" ? "B" : "A";
+    return generatedFollowToken({
+      shellMode,
+      stage: distStage,
+      dataSide,
+      inspectPos: side === "B" ? inspectPosB : inspectPosA,
+      source: displayed?.[side]?.source ?? null,
+      timeline: {
+        runId: timelineSnap.runId,
+        phase: timelineSnap.phase,
+        playback: timelineSnap.playback,
+        stepInFlight: timelineSnap.stepInFlight,
+        side: timelineSnap.sides[side] ?? null,
+      },
+    });
+  }, [shellMode, distStage, dataSide, inspectPosA, inspectPosB, displayed, timelineSnap]);
   const [traceTermIndex, setTraceTermIndex] = useState<number | undefined>(undefined);
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffMetric, setDiffMetric] = useState<DiffMetric>("signFlip");
@@ -497,7 +581,7 @@ export function App() {
   const generateLiveRef = useRef(generateLive);
   generateLiveRef.current = generateLive;
 
-  useEffect(()=>{Object.assign(window,{__gcSelection:selection,__gcViewMode:viewMode,__gcLod:explorerLod,__gcNode:explorerNodeId,__gcCamera:()=>explorerViewCamera.current,__gcVisitCount:()=>history.current.past.length});},[selection,viewMode,explorerLod,explorerNodeId]);
+  useEffect(()=>{Object.assign(window,{__gcSelection:selection,__gcViewMode:viewMode,__gcLod:explorerLod,__gcNode:explorerNodeId,__gcCamera:()=>explorerViewCamera.current,__gcVisitCount:()=>history.current.past.length,__gcVocabSelect:setVocabularySelected,__gcVocabFocus:(id:number)=>{setVocabularySelected(id);setVocabularyFocusId(id);},__gcDistSelect:(id:number)=>{setRankingCandidate(id);setMatrixPickedFlat(id);},__gcDistFocus:(id:number)=>{setRankingCandidate(id);setMatrixPickedFlat(id);setDistFocusId(id);},__gcDistView:setDistView,__gcDistScale:setDistVisualScale,__gcRankingLimit:setRankingLimit,__gcOpenDistribution:(stage:string)=>{setVocabularyOpen(false);setViewMode("explorer");setExplorerLod(1);setExplorerNodeId(`output/${stage}`);setExplorerDetail(null);setDistFitToken(t=>t+1);},__gcSceneStats:sceneStats});},[selection,viewMode,explorerLod,explorerNodeId]);
   const stage = explorerSelected?.stage ?? globalStages[explorerNodeId ?? ""];
   const activePosition = dataSide==="B"?inspectPosB:inspectPosA;
   const visiblePosition=dataSide==="diff"?Math.min(inspectPosA,inspectPosB):activePosition;
@@ -560,9 +644,9 @@ export function App() {
 
   function snapshot() {
     return {lod:explorerLod,block:explorerBlock,nodeId:explorerNodeId,head:explorerHead,detail:explorerDetail,
-      camera:explorerViewCamera.current,flat:matrixPickedFlat,mode:viewMode,selection,side:dataSide,
+      camera:explorerViewCamera.current,flat:matrixPickedFlat,rankingCandidate,rankingLimit,distView,distVisualScale,mode:viewMode,selection,side:dataSide,
       term:traceTermIndex,diffOpen,diffCursor,diffHits,diffNext,diffStatus,diffScope,diffMetric,diffRelative,diffRow,diffCol,
-      positionA,positionB,linkMode,encoding,scroll:document.querySelector(".gc-explorer-inspector-col")?.scrollTop??0};
+      vocabularyOpen,vocabularySelected,vocabularyView,positionA,positionB,linkMode,encoding,scroll:document.querySelector(".gc-explorer-inspector-col")?.scrollTop??0};
   }
   type Visit = ReturnType<typeof snapshot>;
   const history = useRef<{past:Visit[],future:Visit[]}>({past:[],future:[]});
@@ -573,8 +657,15 @@ export function App() {
     h.future=[];
   }
   function restore(v:Visit){
+    setVocabularyOpen(v.vocabularyOpen);setVocabularySelected(v.vocabularySelected);
+    setVocabularyView({
+      surface: v.vocabularyView?.surface ?? "3d",
+      query: v.vocabularyView?.query ?? "",
+      filter: v.vocabularyView?.filter ?? "all",
+      scroll: v.vocabularyView?.scroll ?? 0,
+    });
     setExplorerLod(v.lod);setExplorerBlock(v.block);setExplorerNodeId(v.nodeId);setExplorerHead(v.head);
-    setAttHead(v.head);setExplorerDetail(v.detail);setMatrixPickedFlat(v.flat);setTraceTermIndex(v.term);
+    setAttHead(v.head);setExplorerDetail(v.detail);setMatrixPickedFlat(v.flat);setRankingCandidate(v.rankingCandidate);setRankingLimit(v.rankingLimit ?? 5);setDistView(v.distView ?? "perspective");setDistVisualScale(v.distVisualScale ?? "linear");setTraceTermIndex(v.term);
     setViewMode(v.mode);setSelection(v.selection);setDataSide(v.side);setLinkMode(v.linkMode);setEncoding(v.encoding);
     setDiffOpen(v.diffOpen);setDiffCursor(v.diffCursor);
     if (diffPairKey.current && diffPairKey.current === currentPairKey()) {
@@ -599,6 +690,8 @@ export function App() {
   }
   function explorerBack(){visit();}
   function onExplorerSelect(n:ModelNode|null){
+    if(vocabularyOpen) remember();
+    setVocabularyOpen(false);
     setExplorerNodeId(n?.id??null);
     if(n?.layer!=null)setAttLayer(n.layer);
     if(n && n.kind!=="group"){
@@ -610,6 +703,7 @@ export function App() {
     }
   }
   function base(lod:0|1|2,block:number|null,id:string|null,save=true){
+    setVocabularyOpen(false);
     if(save)remember();
     setPendingOperation(null);
     setExplorerLod(lod);setExplorerBlock(lod===2?block:null);setExplorerNodeId(id);
@@ -1491,6 +1585,7 @@ export function App() {
             style={{ "--gc-tree-width": treeWidth == null ? undefined : `${treeWidth}px`, "--gc-inspector-width": inspectorWidth == null ? undefined : `${inspectorWidth}px` } as CSSProperties}
             data-testid="unified-shell">
             <aside className="gc-explorer-nav-col" aria-label="Explorer tree">
+              <div className="gc-vocab-entry"><span>Input</span><button type="button" onClick={()=>{remember();setVocabularyOpen(true);setVocabularyView(v=>({...v,surface:v.surface??"3d"}));setVocabularyFitToken(t=>t+1);setViewMode("explorer");}}>Vocabulary</button></div>
               <ExplorerGraph
                 lod={explorerLod}
                 expandedBlock={explorerBlock}
@@ -1533,6 +1628,39 @@ export function App() {
             </aside>
             {divider("tree")}
             <section className="scene-stage" aria-label="Explorer 3D">
+              {dist3dActive && distStage && distField ? (
+                <DistributionChrome
+                  visible
+                  stage={distStage}
+                  side={dataSide}
+                  view={distView}
+                  onView={setDistView}
+                  onFit={() => setDistFitToken((t) => t + 1)}
+                  field={distField}
+                  generateSelectedId={generateSelectedId}
+                  visualScale={distVisualScale}
+                  onVisualScale={setDistVisualScale}
+                  entriesLabel={distField.argmax != null ? (vocabulary?.[distField.argmax]?.display ?? `ID ${distField.argmax}`) : null}
+                />
+              ) : null}
+              <VocabularyExplorerChrome
+                visible={vocabulary3dActive}
+                view={vocabularyView}
+                onView={setVocabularyView}
+                entries={vocabulary}
+                idsA={vocabularyIdsA}
+                idsB={vocabularyIdsB}
+                onFit={() => setVocabularyFitToken((t) => t + 1)}
+                onFocusMatch={() => {
+                  const rows = filterVocabularyEntries(vocabulary, vocabularyView.query, vocabularyView.filter, vocabUsageForFocus);
+                  if (rows.length === 1) {
+                    setVocabularySelected(rows[0].id);
+                    setVocabularyFocusId(rows[0].id);
+                  }
+                }}
+              />
+              <VocabularyLabelOverlay visible={vocabulary3dActive || dist3dActive} />
+              <VocabularyPanel view={vocabularyView} onView={setVocabularyView} visible={vocabularyOpen && vocabularyView.surface === "table"} entries={vocabulary} idsA={vocabularyIdsA} idsB={vocabularyIdsB} selected={vocabularySelected} onSelect={setVocabularySelected} />
               {shellMode === "generate" ? (
                 <InspectionDataSource
                   surface="scene"
@@ -1542,7 +1670,7 @@ export function App() {
                   state={inspectionState}
                 />
               ) : null}
-              {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" ? (
+              {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" && !vocabulary3dActive && !dist3dActive ? (
                 <VisualizationLegend
                   matrixScale={viewMode === "explorer" ? matrix?.scale : undefined}
                   encoding={encoding}
@@ -1571,7 +1699,44 @@ export function App() {
                 snapA={snapAView}
                 snapB={snapBView}
                 deltaAvailable={displayed?.deltaAvailable ?? false}
-                explorer={viewMode === "explorer" ? {
+                vocabulary={vocabularyOpen ? {
+                  active: true,
+                  surface: vocabularyView.surface,
+                  entries: vocabulary,
+                  idsA: vocabularyIdsA,
+                  idsB: vocabularyIdsB,
+                  selected: vocabularySelected,
+                  onSelect: setVocabularySelected,
+                  query: vocabularyView.query,
+                  filter: vocabularyView.filter,
+                  fitToken: vocabularyFitToken,
+                  focusId: vocabularyFocusId,
+                  onFocusConsumed: () => setVocabularyFocusId(null),
+                  onFocusToken: (id) => { setVocabularySelected(id); setVocabularyFocusId(id); },
+                } : undefined}
+                distribution={dist3dActive && distStage && distField ? {
+                  active: true,
+                  stage: distStage,
+                  side: dataSide,
+                  rankingA,
+                  rankingB,
+                  deltaAvailable: displayed?.deltaAvailable ?? false,
+                  topN: rankingLimit,
+                  entries: vocabulary,
+                  selected: rankingCandidate,
+                  onSelect: (id) => { setRankingCandidate(id); setMatrixPickedFlat(id); },
+                  fitToken: distFitToken,
+                  view: distView,
+                  focusId: distFocusId,
+                  onFocusConsumed: () => setDistFocusId(null),
+                  onFocusToken: (id) => { setRankingCandidate(id); setMatrixPickedFlat(id); setDistFocusId(id); },
+                  generateSelectedId,
+                  heights: distField.heights,
+                  visualScale: distVisualScale,
+                  fitMinZ: distFitRange.minZ,
+                  fitMaxZ: distFitRange.maxZ,
+                } : undefined}
+                explorer={viewMode === "explorer" && !vocabulary3dActive && !dist3dActive ? {
                   lod: explorerLod,
                   expandedLayer: explorerBlock,
                   onLodChange: setExplorerLod,
@@ -1626,6 +1791,8 @@ export function App() {
             </section>
             {divider("inspector")}
             <aside className="gc-explorer-inspector-col" aria-label="Component inspector">
+              {vocabularyOpen && <VocabularyInspector entry={vocabularySelected == null ? null : vocabulary?.[vocabularySelected] ?? null} idsA={vocabularyIdsA} idsB={vocabularyIdsB} matchesFilter={vocabularySelected == null || !vocabulary?.[vocabularySelected] ? true : filterVocabularyEntries([vocabulary[vocabularySelected]], vocabularyView.query, vocabularyView.filter, vocabUsageForFocus).length === 1} canRank={!!(displayed?.A.snapshot || displayed?.B.snapshot)} canEmbed={vocabularySelected != null} onRanking={(stage)=>{remember();setVocabularyOpen(false);setViewMode("explorer");setExplorerLod(1);setExplorerNodeId(`output/${stage}`);setExplorerDetail(null);setRankingCandidate(vocabularySelected);}} onEmbedding={()=>{if(vocabularySelected==null)return; const n=nodeById(model,"embedding/table"); if(n){openMatrixDetail(n);setMatrixPickedFlat(vocabularySelected * 64);}}} />}
+              <div style={{display:vocabularyOpen?"none":undefined}}>
               {shellMode === "generate" ? (
                 <InspectionDataSource
                   surface="inspector"
@@ -1808,6 +1975,12 @@ export function App() {
                   {matrixWeightA ? " "+matrixWeightA[matrixPickedFlat]?.toPrecision(6) : " "+pickedScalar}
                 </p>}
               </div>
+              {viewMode === "explorer" && explorerDetail?.mode !== "operation" && ["output", "output/logits", "output/softmax", "output/prediction"].includes(explorerNodeId ?? "") && <RankingPanel
+                vocabulary={vocabulary} onVocabulary={(id)=>{remember();setVocabularySelected(id);setVocabularyOpen(true);setVocabularyView(v=>({...v,surface:v.surface??"3d"}));setVocabularyFitToken(t=>t+1);}}
+                stage={explorerNodeId === "output/logits" ? "logit" : "probability"} a={displayed?.A.snapshot ?? null} b={displayed?.B.snapshot ?? null} side={dataSide} deltaAvailable={displayed?.deltaAvailable ?? false}
+                selected={rankingCandidate} onSelect={(id) => { setRankingCandidate(id); setMatrixPickedFlat(id); }}
+                limit={rankingLimit} onLimit={setRankingLimit}
+                onExplain={(id, kind) => { setRankingCandidate(id); setMatrixPickedFlat(id); explainPickedValue(id, undefined, nodeById(model, kind === "logit" ? "output/logits" : "output/softmax")); }} />}
               <ComponentInspector
                 nodeId={explorerNodeId}
                 nodeLabel={explorerSelected?.label ?? "Model"}
@@ -1850,6 +2023,7 @@ export function App() {
               />
               </>
               ) : null}
+              </div>
             </aside>
           </div>
       </main>

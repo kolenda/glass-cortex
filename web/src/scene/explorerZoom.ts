@@ -15,7 +15,9 @@ export type ExplorerCamSnap = {
 export const explorerViewCamera: {
   current: ExplorerCamSnap | null;
   restore: ExplorerCamSnap | null;
-} = { current: null, restore: null };
+  /** Explorer pose parked while Vocabulary 3D owns the shared camera. */
+  suspended: ExplorerCamSnap | null;
+} = { current: null, restore: null, suspended: null };
 
 export function markExplorerCameraFit() {
   explorerCameraEpoch.fit += 1;

@@ -115,14 +115,14 @@ export function ComponentInspector({
     : vectorPick;
   const heatPres = displayView ? presentationGrid(displayView.rows, displayView.cols, displayView.values.length) : null;
   const st = displayView ? stats1d(displayView.values.filter(Number.isFinite)) : null;
-  const stageName = inspectStage !== undefined ? STAGE_LABELS[inspectStage] : undefined;
+  const stageName = nodeId === "output/softmax" ? "Probabilities" : nodeId === "output/prediction" ? "Probabilities" : inspectStage !== undefined ? STAGE_LABELS[inspectStage] : undefined;
   const showAttn = stage === 8 && layer !== undefined && onPickToken;
 
   return (
     <div className="gc-component-inspector">
       <h3 className="gc-subhead">{nodeLabel}</h3>
       <p className="gc-inspector-meta">
-        Side {side} · position {position}
+        {dataSide === "diff" ? `Δ = B − A · positions A ${position} / B ${positionOther}` : `Side ${side} · position ${dataSide === "B" ? positionOther : position}`}
         {layer !== undefined && layer>=0 ? ` · L${layer}` : ""}
         {stageName ? ` · ${stageName}` : ""}
         {head >= 0 ? ` · H${head}` : ""}

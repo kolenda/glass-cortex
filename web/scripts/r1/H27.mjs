@@ -48,7 +48,9 @@ await run('H27', async (u, t, e) => {
         run: tl().runId,
         phase: tl().phase,
         source: fr()?.A.source?.runId,
+        sourceKind: fr()?.A.source?.kind,
         B: fr()?.B.source?.runId,
+        BKind: fr()?.B.source?.kind,
         k: fr()?.target.k,
         dom: document.querySelector('[data-testid=nav-result]')?.innerText,
         rgb
@@ -78,10 +80,10 @@ await run('H27', async (u, t, e) => {
     await p.waitForFunction(pair => pair.every(([id]) => h.traffic.some(m => m.id === id)), pair);
     const draws = await p.evaluate(old => rows.splice(0).filter(r => r.run !== old), old);
     check('draws around late pair', split > 0 && draws.length > split, true);
-    const stale = r => r.source === old || r.B === old || !!(r.dom && r.dom === before.dom) || !!(r.rgb && r.rgb.every((v, i) => Math.abs(v - before.rgb[i]) < 1e-6));
+    const stale = r => (r.sourceKind === 'generate' && r.source === old) || (r.BKind === 'generate' && r.B === old) || !!(r.dom && r.dom === before.dom) || !!(r.rgb && r.rgb.every((v, i) => Math.abs(v - before.rgb[i]) < 1e-6));
     check('old DOM measured', !!before.dom, true);
     check('independent source control', stale({
-      source: old
+      source: old, sourceKind: 'generate'
     }), true);
     check('independent DOM control', stale({
       dom: before.dom

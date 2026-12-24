@@ -1,3 +1,4 @@
+import { parseVocabulary } from "../io/vocabulary";
 /// <reference lib="webworker" />
 import { GC_STAGE_ATTENTION_PROBS, GC_STAGE_LOGITS } from "../inspection/stages";
 import { runResultFromSnapshot } from "../inspection/selectors";
@@ -812,6 +813,7 @@ async function runFibersPipeline(
   }
 }
 
+let vocabularyBuffer: ArrayBuffer | null = null;
 async function ensureEngine() {
   if (mod) return;
   mod = await loadModule();
@@ -827,6 +829,16 @@ async function ensureEngine() {
       return r.arrayBuffer();
     }),
   ]);
+  // A vocabulary mismatch must not turn a working engine into a failed ranking.
+  // Keep the ID-only UI when the static asset cannot be authenticated and parsed.
+  try {
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", tokBuf)), b => b.toString(16).padStart(2, "0")).join("");
+    if (tokBuf.byteLength !== 6227 || digest !== "037cb335abb25d1fa9e8ecae30ed2a3a8ace9302862ebcdc05d51a6bbb10c312") throw new Error("Unexpected tokenizer asset identity");
+    parseVocabulary(tokBuf);
+    vocabularyBuffer = tokBuf;
+  } catch {
+    vocabularyBuffer = null;
+  }
   const m = writeBuffer(mod.HEAPU8, mod._malloc, modelBuf);
   const t = writeBuffer(mod.HEAPU8, mod._malloc, tokBuf);
   const err = mod.initEngine(m.ptr, m.len, t.ptr, t.len) as unknown as string;
@@ -844,6 +856,11 @@ async function ensureEngine() {
 
 async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
   try {
+    if (msg.type === "vocabulary") {
+      const valid = msg.model === "stories260K" && msg.assetVersion === "tok512-v1";
+      self.postMessage({ type: "vocabulary", requestId: msg.requestId, model: msg.model, assetVersion: msg.assetVersion, ok: valid && !!vocabularyBuffer, data: valid && vocabularyBuffer ? vocabularyBuffer.slice(0) : undefined, error: valid ? (vocabularyBuffer ? undefined : "Tokenizer unavailable") : "Tokenizer identity mismatch" } satisfies WorkerOut);
+      return;
+    }
     if (isGenCommand(msg.type)) {
       await ensureEngine();
       const genMsg = msg as Parameters<GenerationBridge["dispatch"]>[0];

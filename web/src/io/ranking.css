@@ -1,0 +1,21 @@
+.gc-ranking { padding: 8px; border: 1px solid #53677d; margin: 8px 0; color: #e3edf6; font-size: 12px; min-width: 0; }
+.gc-ranking h3, .gc-ranking p { margin: 4px 0; }
+.gc-ranking button { color: inherit; background: #1b2b3b; border: 1px solid #61778c; cursor: pointer; font-size: 12px; }
+.gc-ranking button[aria-pressed="true"] { border-color: #f6cc66; }
+.gc-ranking-list { max-height: 270px; overflow-y: auto; overflow-x: hidden; margin: 2px 0 8px; }
+.gc-ranking-header, .gc-ranking-row { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(30px, .7fr) minmax(62px, auto); gap: 5px; align-items: center; }
+.gc-ranking-header { padding: 6px 5px; font-weight: 600; }
+.gc-ranking-header span:nth-child(2) { text-align: center; }
+.gc-ranking-header span:last-child, .gc-ranking-row span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.gc-ranking-row { width: 100%; min-height: 30px; text-align: left; padding: 5px 4px; font-variant-numeric: tabular-nums; }
+.gc-ranking-row span { white-space: nowrap; }
+.gc-ranking-row.selected { background: #394b55; outline: 2px solid #f6cc66; outline-offset: -2px; }
+.gc-ranking-bar { height: 12px; position: relative; background: #26394b; }
+.gc-ranking-bar.signed { background: linear-gradient(to right, #26394b 49%, #ccd8e4 49%, #ccd8e4 51%, #26394b 51%); }
+.gc-ranking-bar i { position: absolute; height: 8px; top: 2px; }
+.gc-ranking-bar i.positive { background: #2dd4bf; }
+.gc-ranking-bar i.negative { background: #fbbf24; }
+.gc-ranking-detail { font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.gc-ranking-detail button { margin: 5px 4px 0 0; }
+
+.gc-ranking-name {display:flex;flex-direction:column;overflow:hidden}.gc-ranking-name strong {font-size:13px;overflow:hidden;text-overflow:ellipsis}.gc-ranking-name small {font-size:12px}.gc-ranking-detail table {width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}.gc-ranking-detail th {text-align:left}.gc-ranking-detail td {text-align:right}.gc-ranking-detail th,.gc-ranking-detail td {padding:1px 3px}

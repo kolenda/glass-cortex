@@ -37,6 +37,14 @@ import { NavigationCameraRecorder } from "../navigation/NavigationCameraRecorder
 import type { DataSide, SceneSelection, ViewMode } from "./sceneTypes";
 import { getRenderSettings, renderSettingsStore } from "../render/renderSettingsStore";
 import { sceneStats } from "../render/sceneStats";
+import { VocabularyGrid3D } from "../io/VocabularyGrid3D";
+import { VocabularyNavigation } from "../io/VocabularyNavigation";
+import { DistributionGrid3D } from "../io/DistributionGrid3D";
+import { DistributionNavigation } from "../io/DistributionNavigation";
+import { vocabUserOrbit } from "../io/vocabularyCamera";
+import type { VocabularyEntry } from "../io/vocabulary";
+import type { Ranking } from "../io/ranking";
+import type { DistSide, DistStage, DistView, DistVisualScale } from "../io/distributionField";
 import {
   collectStaticGpuDiagnostics,
   gpuDiagnostics,
@@ -44,6 +52,45 @@ import {
 } from "../render/gpuDiagnostics";
 
 export type { DataSide, SceneSelection, ViewMode } from "./sceneTypes";
+
+export type VocabularySceneBinding = {
+  active: boolean;
+  surface: "3d" | "table";
+  entries: VocabularyEntry[] | null;
+  idsA: readonly number[] | null;
+  idsB: readonly number[] | null;
+  selected: number | null;
+  onSelect: (id: number) => void;
+  query: string;
+  filter: string;
+  fitToken: number;
+  focusId: number | null;
+  onFocusConsumed: () => void;
+  onFocusToken: (id: number) => void;
+};
+
+export type DistributionSceneBinding = {
+  active: boolean;
+  stage: DistStage;
+  side: DistSide;
+  rankingA: Ranking | null;
+  rankingB: Ranking | null;
+  deltaAvailable: boolean;
+  topN: number;
+  entries: VocabularyEntry[] | null;
+  selected: number | null;
+  onSelect: (id: number) => void;
+  fitToken: number;
+  view: DistView;
+  focusId: number | null;
+  onFocusConsumed: () => void;
+  onFocusToken: (id: number) => void;
+  generateSelectedId: number | null;
+  heights: Float32Array | null;
+  visualScale: DistVisualScale;
+  fitMinZ: number;
+  fitMaxZ: number;
+};
 
 type ExplorerOverlay = {
   lod: 0 | 1 | 2;
@@ -95,6 +142,8 @@ type Props = {
   snapA?: PositionSnapshot | null;
   snapB?: PositionSnapshot | null;
   deltaAvailable?: boolean;
+  vocabulary?: VocabularySceneBinding;
+  distribution?: DistributionSceneBinding;
 };
 
 function sensitivityFor(
@@ -110,7 +159,7 @@ function sensitivityFor(
   return d;
 }
 
-function Environment() {
+function Environment({ disableFog = false }: { disableFog?: boolean }) {
   const { scene } = useThree();
   const amb = useRef<AmbientLight>(null);
   const dir = useRef<DirectionalLight>(null);
@@ -120,7 +169,9 @@ function Environment() {
     if (scene.background && "set" in scene.background) {
       (scene.background as Color).set(e.background);
     }
-    if (scene.fog && "near" in scene.fog) {
+    if (disableFog) {
+      scene.fog = null;
+    } else if (scene.fog && "near" in scene.fog) {
       scene.fog.color.set(e.background);
       scene.fog.near = e.fogNear;
       scene.fog.far = e.fogFar;
@@ -135,7 +186,7 @@ function Environment() {
   return (
     <>
       <color attach="background" args={[e0.background]} />
-      <fog attach="fog" args={[e0.background, e0.fogNear, e0.fogFar]} />
+      {!disableFog ? <fog attach="fog" args={[e0.background, e0.fogNear, e0.fogFar]} /> : null}
       <ambientLight ref={amb} intensity={e0.ambient} />
       <directionalLight
         ref={dir}
@@ -150,6 +201,10 @@ function Environment() {
 const ortho = diagnosticView(window.location.search);
 
 function SceneContent(props: Props) {
+  const [vocabHover, setVocabHover] = useState<number | null>(null);
+  const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
+  const dist3d = !!(!vocab3d && props.distribution?.active);
+  const isolated3d = vocab3d || dist3d;
   // The R3F root may commit later than the DOM. Retire the old run before
   // its next draw, even while the replacement scene is still being built.
   const dataGroup = useRef<import("three").Group>(null);
@@ -233,10 +288,42 @@ function SceneContent(props: Props) {
   return (
     <>
       <NavigationCameraRecorder />
-      <Environment />
-      {!ortho && <GlassFloor />}
+      <Environment disableFog={isolated3d} />
+      {!ortho && !isolated3d && <GlassFloor />}
       <group ref={dataGroup}>
-      {props.explorer ? (
+      {vocab3d && props.vocabulary ? (
+        <VocabularyGrid3D
+          entries={props.vocabulary.entries}
+          idsA={props.vocabulary.idsA}
+          idsB={props.vocabulary.idsB}
+          query={props.vocabulary.query}
+          filter={props.vocabulary.filter}
+          selected={props.vocabulary.selected}
+          onSelect={props.vocabulary.onSelect}
+          hoverId={vocabHover}
+          onHover={setVocabHover}
+          onFocusToken={props.vocabulary.onFocusToken}
+        />
+      ) : null}
+      {dist3d && props.distribution ? (
+        <DistributionGrid3D
+          stage={props.distribution.stage}
+          side={props.distribution.side}
+          rankingA={props.distribution.rankingA}
+          rankingB={props.distribution.rankingB}
+          deltaAvailable={props.distribution.deltaAvailable}
+          topN={props.distribution.topN}
+          entries={props.distribution.entries}
+          selected={props.distribution.selected}
+          hoverId={vocabHover}
+          onSelect={props.distribution.onSelect}
+          onHover={setVocabHover}
+          onFocusToken={props.distribution.onFocusToken}
+          generateSelectedId={props.distribution.generateSelectedId}
+          visualScale={props.distribution.visualScale}
+        />
+      ) : null}
+      {!isolated3d && props.explorer ? (
         <>
           <ExplorerScene3D
             lod={props.explorer.lod}
@@ -280,7 +367,8 @@ function SceneContent(props: Props) {
             clock={props.explorer.clock}
           />
         </>
-      ) : (
+      ) : null}
+      {!isolated3d && !props.explorer ? (
         <>
           <GlassPanels
             labels={!ortho}
@@ -301,9 +389,32 @@ function SceneContent(props: Props) {
             <SelectionRing layer={props.selection.layer} dim={props.selection.dim} />
           ) : null}
         </>
-      )}
+      ) : null}
       </group>
-      {props.explorer && props.onSemantic && !ortho ? (
+      {vocab3d && props.vocabulary ? (
+        <VocabularyNavigation
+          enabled
+          fitToken={props.vocabulary.fitToken}
+          focusId={props.vocabulary.focusId}
+          selected={props.vocabulary.selected}
+          onFocusDone={props.vocabulary.onFocusConsumed}
+        />
+      ) : null}
+      {dist3d && props.distribution ? (
+        <DistributionNavigation
+          enabled
+          fitToken={props.distribution.fitToken}
+          view={props.distribution.view}
+          heights={props.distribution.heights}
+          fitMinZ={props.distribution.fitMinZ}
+          fitMaxZ={props.distribution.fitMaxZ}
+          visualScaleKey={`${props.distribution.stage}:${props.distribution.visualScale}`}
+          focusId={props.distribution.focusId}
+          selected={props.distribution.selected}
+          onFocusDone={props.distribution.onFocusConsumed}
+        />
+      ) : null}
+      {props.explorer && props.onSemantic && !ortho && !isolated3d ? (
         <>
           <NavigationRig
             lod={props.explorer.lod}
@@ -327,6 +438,9 @@ function SceneContent(props: Props) {
         enableZoom={false}
         enableDamping={false}
         dampingFactor={0.06}
+        onStart={() => {
+          if (isolated3d) vocabUserOrbit.active = true;
+        }}
       />}
     </>
   );
@@ -361,8 +475,6 @@ function RenderStatsCollector() {
   useFrame((_state, delta) => {
     const overlayStats = getRenderSettings().showStats;
     const gpuSample = gpuDiagnostics.sampling;
-    if (!overlayStats && !gpuSample) return;
-
     sceneStats.fps = 1 / Math.max(delta, 1e-6);
     sceneStats.frameMs = delta * 1000;
     sceneStats.drawCalls = gl.info.render.calls;
@@ -370,6 +482,7 @@ function RenderStatsCollector() {
     sceneStats.pixelRatio = gl.getPixelRatio();
     sceneStats.width = size.width;
     sceneStats.height = size.height;
+    if (!overlayStats && !gpuSample) return;
 
     if (gpuSample) {
       collectStaticGpuDiagnostics(gl);
@@ -397,6 +510,8 @@ function ToneMappingSync() {
 }
 
 export function GlassScene(props: Props & { cameraResetToken: number }) {
+  const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
+  const dist3d = !!(!vocab3d && props.distribution?.active);
   useEffect(() => {
     const w = window as Window & { __gcCanvasEpoch?: number };
     w.__gcCanvasEpoch = (w.__gcCanvasEpoch ?? 0) + 1;
@@ -427,7 +542,9 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
       orthographic={!!ortho}
       camera={ortho ? { manual: true } : { position: [0, 1.5, 14], fov: 19 }}
       dpr={dpr}
-      onPointerMissed={() => {if(!props.explorer)props.onSelect(null)}}
+      onPointerMissed={() => {
+        if (!props.explorer && !vocab3d && !dist3d) props.onSelect(null);
+      }}
       gl={{
         antialias: true,
         alpha: false,
@@ -440,7 +557,10 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
         gl.toneMapping = NoToneMapping;
       }}
     >
-      <CameraFraming resetToken={props.cameraResetToken} disabled={!!props.explorer && !ortho} />
+      <CameraFraming
+        resetToken={props.cameraResetToken}
+        disabled={(!ortho && !!props.explorer) || vocab3d || dist3d}
+      />
       <CameraExportBridge />
       <ToneMappingSync />
       <RenderStatsCollector />

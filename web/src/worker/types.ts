@@ -338,6 +338,7 @@ export type CancelAnalysisRequest = {
 };
 
 export type WorkerIn =
+  | { type: "vocabulary"; requestId: number; model: string; assetVersion: string }
   | CompareRequest
   | CancelRequest
   | CaptureRequest
@@ -403,6 +404,7 @@ export type AnalyzeDifferencesResponse = {
 };
 
 export type WorkerOut =
+  | { type: "vocabulary"; requestId: number; model: string; assetVersion: string; ok: boolean; data?: ArrayBuffer; error?: string }
   | {
       type: "ready";
       maxSeqLen: number;
