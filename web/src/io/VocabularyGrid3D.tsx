@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef } from "react";
 import {
   AdditiveBlending,
   DoubleSide,
+  Group,
   InstancedMesh,
   Matrix4,
   MeshBasicMaterial,
@@ -47,10 +48,13 @@ export type VocabularyGrid3DProps = {
   query: string;
   filter: string;
   selected: number | null;
+  selectedB?: number | null;
   onSelect: (id: number) => void;
   onHover: (id: number | null) => void;
   hoverId: number | null;
   onFocusToken?: (id: number) => void;
+  showLabels?: boolean;
+  compactLabels?: boolean;
 };
 
 export function VocabularyGrid3D({
@@ -60,11 +64,15 @@ export function VocabularyGrid3D({
   query,
   filter,
   selected,
+  selectedB = null,
   onSelect,
   onHover,
   hoverId,
   onFocusToken,
+  showLabels = true,
+  compactLabels = false,
 }: VocabularyGrid3DProps) {
+  const groupRef = useRef<Group>(null);
   const usage = useMemo(() => buildVocabularyUsage(idsA, idsB), [idsA, idsB]);
   const matchMask = useMemo(() => {
     if (!entries) return new Uint8Array(0);
@@ -126,7 +134,7 @@ export function VocabularyGrid3D({
     for (let id = 0; id < VOCAB_TOKEN_COUNT; id++) {
       const entry = entries[id];
       const match = matchMask[id] === 1;
-      const sel = selected === id;
+      const sel = selected === id || selectedB === id;
       const hov = hoverId === id;
       const [x, y, z] = vocabLocalPosition(id);
       const mem = tokenMembership(id, usage, idsA, idsB);
@@ -149,7 +157,7 @@ export function VocabularyGrid3D({
     const w = window as Window & { __gcVocabPainted?: number; __gcVocabTiles?: number };
     w.__gcVocabPainted = VOCAB_TOKEN_COUNT;
     w.__gcVocabTiles = VOCAB_TOKEN_COUNT;
-  }, [entries, matchMask, selected, hoverId, usage, idsA, idsB, searching]);
+  }, [entries, matchMask, selected, selectedB, hoverId, usage, idsA, idsB, searching]);
 
   useEffect(() => {
     return () => {
@@ -158,9 +166,9 @@ export function VocabularyGrid3D({
       coreMat.dispose();
       glowMat.dispose();
       ringMat.dispose();
-      setVocabularyLabels([]);
+      if (showLabels) setVocabularyLabels([]);
     };
-  }, [coreGeo, glowGeo, coreMat, glowMat, ringMat]);
+  }, [coreGeo, glowGeo, coreMat, glowMat, ringMat, showLabels]);
 
   const handleClick = (ev: ThreeEvent<MouseEvent>) => {
     ev.stopPropagation();
@@ -170,7 +178,7 @@ export function VocabularyGrid3D({
   };
 
   return (
-    <group name="nav-vocabulary" userData={{ gcNav: { kind: "vocabulary", id: "vocabulary/grid" } }}>
+    <group ref={groupRef} name="nav-vocabulary" userData={{ gcNav: { kind: "vocabulary", id: "vocabulary/grid" } }}>
       <mesh position={[0, 0, -0.08]} renderOrder={-2} raycast={() => {}}>
         <planeGeometry args={[extent.width + 0.35, extent.height + 0.28]} />
         <meshBasicMaterial color="#0b1220" transparent opacity={0.45} depthWrite={false} toneMapped={false} />
@@ -213,21 +221,39 @@ export function VocabularyGrid3D({
           </mesh>
         </Billboard>
       ) : null}
-      <VocabularyGridLabels
-        entries={entries}
-        selected={selected}
-        hoverId={hoverId}
-        matchMask={matchMask}
-        usage={usage}
-        idsA={idsA}
-        idsB={idsB}
-        query={query}
-      />
+      {selectedB != null && selectedB !== selected && entries?.[selectedB] ? (
+        <Billboard position={[...vocabLocalPosition(selectedB)]} renderOrder={20}>
+          <mesh material={ringMat} raycast={() => {}}>
+            <ringGeometry args={[selectedRadius * 1.32, selectedRadius * 1.58, 64]} />
+          </mesh>
+        </Billboard>
+      ) : null}
+      {showLabels ? (
+        <VocabularyGridLabels
+          groupRef={groupRef}
+          entries={entries}
+          selected={selected}
+          hoverId={hoverId}
+          matchMask={matchMask}
+          usage={usage}
+          idsA={idsA}
+          idsB={idsB}
+          query={query}
+          compact={compactLabels}
+        />
+      ) : null}
     </group>
   );
 }
 
+function worldVocabPosition(id: number, group: Group | null, out: Vector3): Vector3 {
+  out.set(...vocabLocalPosition(id));
+  if (group) group.localToWorld(out);
+  return out;
+}
+
 function VocabularyGridLabels({
+  groupRef,
   entries,
   selected,
   hoverId,
@@ -236,7 +262,9 @@ function VocabularyGridLabels({
   idsA,
   idsB,
   query,
+  compact,
 }: {
+  groupRef: { current: Group | null };
   entries: VocabularyEntry[] | null;
   selected: number | null;
   hoverId: number | null;
@@ -245,6 +273,7 @@ function VocabularyGridLabels({
   idsA: readonly number[] | null;
   idsB: readonly number[] | null;
   query: string;
+  compact: boolean;
 }) {
   const { camera, size, scene } = useThree();
   const lastKey = useRef("");
@@ -254,14 +283,19 @@ function VocabularyGridLabels({
       return;
     }
     const cam = camera as import("three").PerspectiveCamera;
-    const cellPx = projectedCellSizePx(cam, size.width, size.height);
+    const group = groupRef.current;
+    worldVocabPosition(0, group, _world);
+    const a = projectToCanvas(_world, cam, size.width, size.height);
+    worldVocabPosition(1, group, _world);
+    const b = projectToCanvas(_world, cam, size.width, size.height);
+    const cellPx = group ? Math.hypot(b.x - a.x, b.y - a.y) : projectedCellSizePx(cam, size.width, size.height);
     const lod = labelLodFromCellPx(cellPx);
     const searching = query.trim().length > 0;
     const candidates: LabelCandidate[] = [];
     const push = (id: number, priority: number, withId: boolean) => {
       const e = entries[id];
       if (!e) return;
-      _world.set(...vocabLocalPosition(id));
+      worldVocabPosition(id, group, _world);
       const p = projectToCanvas(_world, cam, size.width, size.height);
       if (!p.visible) return;
       candidates.push({
@@ -298,8 +332,8 @@ function VocabularyGridLabels({
           push(id, 3, lod === "close");
           continue;
         }
-        if (lod === "close" && match && cellPx > 52) {
-          _world.set(...vocabLocalPosition(id));
+        if (!compact && lod === "close" && match && cellPx > 52) {
+          worldVocabPosition(id, group, _world);
           const p = projectToCanvas(_world, cam, size.width, size.height);
           const near = Math.hypot(p.x - size.width / 2, p.y - size.height / 2) < size.height * 0.42;
           if (near) push(id, 4, true);
@@ -323,7 +357,7 @@ function VocabularyGridLabels({
       };
     };
     const corners = [0, 31, 480, 511].map((id) => {
-      _world.set(...vocabLocalPosition(id));
+      worldVocabPosition(id, group, _world);
       const p = projectToCanvas(_world, cam, size.width, size.height);
       return { id, x: p.x, y: p.y, visible: p.visible };
     });

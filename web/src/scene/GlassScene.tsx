@@ -41,6 +41,10 @@ import { VocabularyGrid3D } from "../io/VocabularyGrid3D";
 import { VocabularyNavigation } from "../io/VocabularyNavigation";
 import { DistributionGrid3D } from "../io/DistributionGrid3D";
 import { DistributionNavigation } from "../io/DistributionNavigation";
+import { EmbeddingLookup3D } from "../io/EmbeddingLookup3D";
+import { EmbeddingNavigation } from "../io/EmbeddingNavigation";
+import type { EmbedSide } from "../io/embedding";
+import type { EmbedStation, MatrixViewMode } from "../io/embeddingLayout";
 import { vocabUserOrbit } from "../io/vocabularyCamera";
 import type { VocabularyEntry } from "../io/vocabulary";
 import type { Ranking } from "../io/ranking";
@@ -90,6 +94,33 @@ export type DistributionSceneBinding = {
   visualScale: DistVisualScale;
   fitMinZ: number;
   fitMaxZ: number;
+};
+
+export type EmbeddingSceneBinding = {
+  active: boolean;
+  entries: VocabularyEntry[] | null;
+  idsA: readonly number[] | null;
+  idsB: readonly number[] | null;
+  labelsA: readonly string[] | null;
+  labelsB: readonly string[] | null;
+  side: EmbedSide;
+  selectedIdA: number | null;
+  selectedIdB: number | null;
+  positionA: number | null;
+  positionB: number | null;
+  dim: number | null;
+  matrix: Float32Array | null;
+  matrixMode: MatrixViewMode;
+  snapA: PositionSnapshot | null;
+  snapB: PositionSnapshot | null;
+  fitToken: number;
+  resetToken: number;
+  focusStation: EmbedStation | null;
+  onFocusConsumed: () => void;
+  onSelectPrompt: (side: "A" | "B", position: number) => void;
+  onSelectVocab: (id: number) => void;
+  onSelectCell: (row: number, col: number) => void;
+  onSelectDim: (dim: number) => void;
 };
 
 type ExplorerOverlay = {
@@ -144,6 +175,7 @@ type Props = {
   deltaAvailable?: boolean;
   vocabulary?: VocabularySceneBinding;
   distribution?: DistributionSceneBinding;
+  embedding?: EmbeddingSceneBinding;
 };
 
 function sensitivityFor(
@@ -203,8 +235,9 @@ const ortho = diagnosticView(window.location.search);
 function SceneContent(props: Props) {
   const [vocabHover, setVocabHover] = useState<number | null>(null);
   const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
-  const dist3d = !!(!vocab3d && props.distribution?.active);
-  const isolated3d = vocab3d || dist3d;
+  const embed3d = !!(!vocab3d && props.embedding?.active);
+  const dist3d = !!(!vocab3d && !embed3d && props.distribution?.active);
+  const isolated3d = vocab3d || embed3d || dist3d;
   // The R3F root may commit later than the DOM. Retire the old run before
   // its next draw, even while the replacement scene is still being built.
   const dataGroup = useRef<import("three").Group>(null);
@@ -305,6 +338,29 @@ function SceneContent(props: Props) {
           onFocusToken={props.vocabulary.onFocusToken}
         />
       ) : null}
+      {embed3d && props.embedding ? (
+        <EmbeddingLookup3D
+          entries={props.embedding.entries}
+          idsA={props.embedding.idsA}
+          idsB={props.embedding.idsB}
+          labelsA={props.embedding.labelsA}
+          labelsB={props.embedding.labelsB}
+          side={props.embedding.side}
+          selectedIdA={props.embedding.selectedIdA}
+          selectedIdB={props.embedding.selectedIdB}
+          positionA={props.embedding.positionA}
+          positionB={props.embedding.positionB}
+          dim={props.embedding.dim}
+          matrix={props.embedding.matrix}
+          matrixMode={props.embedding.matrixMode}
+          snapA={props.embedding.snapA}
+          snapB={props.embedding.snapB}
+          onSelectPrompt={props.embedding.onSelectPrompt}
+          onSelectVocab={props.embedding.onSelectVocab}
+          onSelectCell={props.embedding.onSelectCell}
+          onSelectDim={props.embedding.onSelectDim}
+        />
+      ) : null}
       {dist3d && props.distribution ? (
         <DistributionGrid3D
           stage={props.distribution.stage}
@@ -398,6 +454,16 @@ function SceneContent(props: Props) {
           focusId={props.vocabulary.focusId}
           selected={props.vocabulary.selected}
           onFocusDone={props.vocabulary.onFocusConsumed}
+        />
+      ) : null}
+      {embed3d && props.embedding ? (
+        <EmbeddingNavigation
+          enabled
+          fitToken={props.embedding.fitToken}
+          resetToken={props.embedding.resetToken}
+          focusStation={props.embedding.focusStation}
+          matrixMode={props.embedding.matrixMode}
+          onFocusDone={props.embedding.onFocusConsumed}
         />
       ) : null}
       {dist3d && props.distribution ? (
@@ -511,7 +577,8 @@ function ToneMappingSync() {
 
 export function GlassScene(props: Props & { cameraResetToken: number }) {
   const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
-  const dist3d = !!(!vocab3d && props.distribution?.active);
+  const embed3d = !!(!vocab3d && props.embedding?.active);
+  const dist3d = !!(!vocab3d && !embed3d && props.distribution?.active);
   useEffect(() => {
     const w = window as Window & { __gcCanvasEpoch?: number };
     w.__gcCanvasEpoch = (w.__gcCanvasEpoch ?? 0) + 1;
@@ -543,7 +610,7 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
       camera={ortho ? { manual: true } : { position: [0, 1.5, 14], fov: 19 }}
       dpr={dpr}
       onPointerMissed={() => {
-        if (!props.explorer && !vocab3d && !dist3d) props.onSelect(null);
+        if (!props.explorer && !vocab3d && !dist3d && !embed3d) props.onSelect(null);
       }}
       gl={{
         antialias: true,
@@ -559,7 +626,7 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
     >
       <CameraFraming
         resetToken={props.cameraResetToken}
-        disabled={(!ortho && !!props.explorer) || vocab3d || dist3d}
+        disabled={(!ortho && !!props.explorer) || vocab3d || dist3d || embed3d}
       />
       <CameraExportBridge />
       <ToneMappingSync />

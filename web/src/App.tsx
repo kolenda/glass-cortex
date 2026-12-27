@@ -8,6 +8,22 @@ import { rankingFromSnapshot } from "./io/ranking";
 import { DistributionChrome } from "./io/DistributionChrome";
 import { buildDistributionField, distributionZRange, unionZRange, type DistStage, type DistView, type DistVisualScale } from "./io/distributionField";
 import { generatedFollowToken } from "./io/generatedToken";
+import { EmbeddingChrome } from "./io/EmbeddingChrome";
+import { EmbeddingInspector } from "./io/EmbeddingInspector";
+import {
+  capturedL0,
+  copyEmbedRow,
+  embedCacheKey,
+  EMBED_ASSET_VERSION,
+  EMBED_DIM,
+  EMBED_MODEL_KEY,
+  EMBED_VOCAB,
+  EMBED_WEIGHT_ID,
+  EMBED_WEIGHT_LAYER,
+  maxAbsOf,
+  resolvePromptPosition,
+} from "./io/embedding";
+import type { EmbedStation, MatrixViewMode } from "./io/embeddingLayout";
 import { matrixDisplay } from "./inspection/matrixDisplay";
 import { assetBaseUrl } from "./assetUrl";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
@@ -137,6 +153,19 @@ export function App() {
   const [vocabularyFocusId, setVocabularyFocusId] = useState<number | null>(null);
   const [vocabularySelected, setVocabularySelected] = useState<number | null>(null);
   const vocabularyRequest = useRef(0);
+  const [embeddingOpen, setEmbeddingOpen] = useState(false);
+  const [embeddingIdA, setEmbeddingIdA] = useState<number | null>(null);
+  const [embeddingIdB, setEmbeddingIdB] = useState<number | null>(null);
+  const [embeddingPosA, setEmbeddingPosA] = useState<number | null>(null);
+  const [embeddingPosB, setEmbeddingPosB] = useState<number | null>(null);
+  const [embeddingDim, setEmbeddingDim] = useState<number | null>(null);
+  const [embeddingFitToken, setEmbeddingFitToken] = useState(0);
+  const [embeddingResetToken, setEmbeddingResetToken] = useState(0);
+  const [embeddingFocus, setEmbeddingFocus] = useState<EmbedStation | null>(null);
+  const [embeddingMatrixMode, setEmbeddingMatrixMode] = useState<MatrixViewMode>("overview");
+  const [embedMatrix, setEmbedMatrix] = useState<Float32Array | null>(null);
+  const embedMatrixKey = useRef<string | null>(null);
+  const embedRequest = useRef(0);
   const [rankingCandidate, setRankingCandidate] = useState<number | null>(null);
   const [rankingLimit, setRankingLimit] = useState(5);
   const [distView, setDistView] = useState<DistView>("perspective");
@@ -159,6 +188,7 @@ export function App() {
     setExplorerFitToken((t) => t + 1);
     setVocabularyFitToken((t) => t + 1);
     setDistFitToken((t) => t + 1);
+    setEmbeddingFitToken((t) => t + 1);
   }, []);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [fiberAnimate, setFiberAnimate] = useState(
@@ -417,12 +447,17 @@ export function App() {
     return prompt.length === view.promptLength ? prompt.map(chip => chip.tokenId) : null;
   }
   const vocabularyIdsA = vocabularyPromptIds("A"), vocabularyIdsB = vocabularyPromptIds("B");
+  const embeddingIdsA = shellMode === "compare" ? (result?.a?.ids ?? vocabularyIdsA) : vocabularyIdsA;
+  const embeddingIdsB = shellMode === "compare" ? (result?.b?.ids ?? vocabularyIdsB) : vocabularyIdsB;
+  const embeddingLabelsA = (shellMode === "compare" ? result?.a?.tokenLabels : null) ?? displayed?.A.prefixLabels ?? null;
+  const embeddingLabelsB = (shellMode === "compare" ? result?.b?.tokenLabels : null) ?? displayed?.B.prefixLabels ?? null;
   const vocabulary3dActive = vocabularyOpen && vocabularyView.surface === "3d";
+  const embedding3dActive = embeddingOpen && !vocabularyOpen;
   const distStage: DistStage | null =
     explorerNodeId === "output/logits" ? "logit" :
     explorerNodeId === "output/softmax" ? "softmax" :
     explorerNodeId === "output/prediction" ? "prediction" : null;
-  const dist3dActive = !vocabularyOpen && viewMode === "explorer" && distStage != null;
+  const dist3dActive = !vocabularyOpen && !embeddingOpen && viewMode === "explorer" && distStage != null;
   const vocabUsageForFocus = useMemo(() => buildVocabularyUsage(vocabularyIdsA, vocabularyIdsB), [vocabularyIdsA, vocabularyIdsB]);
   const liveScene = sceneFromFrame(displayed);
   const useLiveFrame = generateLive || (shellMode === "compare" && !!displayed?.A.snapshot);
@@ -430,6 +465,12 @@ export function App() {
   const snapBView = useLiveFrame ? liveScene.snapB : snapB;
   const inspectPosA = useLiveFrame ? liveScene.positionA : positionA;
   const inspectPosB = useLiveFrame ? liveScene.positionB : positionB;
+  const embedRowA = embedMatrix && embeddingIdA != null ? copyEmbedRow(embedMatrix, embeddingIdA) : null;
+  const embedRowB = embedMatrix && embeddingIdB != null ? copyEmbedRow(embedMatrix, embeddingIdB) : null;
+  const l0CapA = capturedL0(snapAView, embeddingPosA);
+  const l0CapB = capturedL0(snapBView, embeddingPosB);
+  const embedScaleM = Math.max(maxAbsOf(embedMatrix), maxAbsOf(embedRowA), maxAbsOf(embedRowB), 1e-6);
+  const embedL0Status = dataSide === "B" ? l0CapB.status : l0CapA.status;
   const rankingA = useMemo(() => rankingFromSnapshot(snapAView), [snapAView]);
   const rankingB = useMemo(() => rankingFromSnapshot(snapBView), [snapBView]);
   const distField = useMemo(
@@ -581,7 +622,26 @@ export function App() {
   const generateLiveRef = useRef(generateLive);
   generateLiveRef.current = generateLive;
 
-  useEffect(()=>{Object.assign(window,{__gcSelection:selection,__gcViewMode:viewMode,__gcLod:explorerLod,__gcNode:explorerNodeId,__gcCamera:()=>explorerViewCamera.current,__gcVisitCount:()=>history.current.past.length,__gcVocabSelect:setVocabularySelected,__gcVocabFocus:(id:number)=>{setVocabularySelected(id);setVocabularyFocusId(id);},__gcDistSelect:(id:number)=>{setRankingCandidate(id);setMatrixPickedFlat(id);},__gcDistFocus:(id:number)=>{setRankingCandidate(id);setMatrixPickedFlat(id);setDistFocusId(id);},__gcDistView:setDistView,__gcDistScale:setDistVisualScale,__gcRankingLimit:setRankingLimit,__gcOpenDistribution:(stage:string)=>{setVocabularyOpen(false);setViewMode("explorer");setExplorerLod(1);setExplorerNodeId(`output/${stage}`);setExplorerDetail(null);setDistFitToken(t=>t+1);},__gcSceneStats:sceneStats});},[selection,viewMode,explorerLod,explorerNodeId]);
+  useEffect(()=>{Object.assign(window,{__gcSelection:selection,__gcViewMode:viewMode,__gcLod:explorerLod,__gcNode:explorerNodeId,__gcCamera:()=>explorerViewCamera.current,__gcVisitCount:()=>history.current.past.length,__gcVocabSelect:setVocabularySelected,__gcVocabFocus:(id:number)=>{setVocabularySelected(id);setVocabularyFocusId(id);},__gcDistSelect:(id:number)=>{setRankingCandidate(id);setMatrixPickedFlat(id);},__gcDistFocus:(id:number)=>{setRankingCandidate(id);setMatrixPickedFlat(id);setDistFocusId(id);},__gcDistView:setDistView,__gcDistScale:setDistVisualScale,__gcRankingLimit:setRankingLimit,__gcOpenDistribution:(stage:string)=>{setVocabularyOpen(false);setEmbeddingOpen(false);setViewMode("explorer");setExplorerLod(1);setExplorerNodeId(`output/${stage}`);setExplorerDetail(null);setDistFitToken(t=>t+1);},__gcOpenEmbedding:()=>{setVocabularyOpen(false);setEmbeddingOpen(true);setViewMode("explorer");setExplorerDetail(null);setEmbeddingIdA(embeddingIdsA?.[inspectPosA]??null);setEmbeddingIdB(embeddingIdsB?.[inspectPosB]??null);setEmbeddingPosA(embeddingIdsA?.[inspectPosA]==null?null:inspectPosA);setEmbeddingPosB(embeddingIdsB?.[inspectPosB]==null?null:inspectPosB);setEmbeddingFitToken(t=>t+1);},__gcEmbedSelectVocab:(id:number)=>{setVocabularySelected(id);setEmbeddingIdA(id);setEmbeddingIdB(id);setEmbeddingPosA(resolvePromptPosition(embeddingIdsA,id,null,inspectPosA));setEmbeddingPosB(resolvePromptPosition(embeddingIdsB,id,null,inspectPosB));},__gcEmbedSelectPrompt:(side:"A"|"B",p:number)=>{const ids=side==="B"?embeddingIdsB:embeddingIdsA;const id=ids?.[p];if(id==null)return;pickInspectToken(side,p);if(side==="A"){setEmbeddingPosA(p);setEmbeddingIdA(id);}else{setEmbeddingPosB(p);setEmbeddingIdB(id);}setVocabularySelected(id);},__gcEmbedDim:setEmbeddingDim,__gcEmbedFocus:setEmbeddingFocus,__gcEmbedMatrixMode:setEmbeddingMatrixMode,__gcEmbedFit:()=>setEmbeddingFitToken(t=>t+1),__gcSceneStats:sceneStats});},[selection,viewMode,explorerLod,explorerNodeId,pickInspectToken,vocabularyIdsA,vocabularyIdsB,embeddingIdsA,embeddingIdsB,inspectPosA,inspectPosB]);
+  useEffect(() => {
+    (window as unknown as { __gcEmbedState?: unknown }).__gcEmbedState = {
+      open: embeddingOpen,
+      idA: embeddingIdA,
+      idB: embeddingIdB,
+      posA: embeddingPosA,
+      posB: embeddingPosB,
+      dim: embeddingDim,
+      rowA: embedRowA ? Array.from(embedRowA) : null,
+      rowB: embedRowB ? Array.from(embedRowB) : null,
+      l0A: l0CapA.values ? Array.from(l0CapA.values) : null,
+      l0B: l0CapB.values ? Array.from(l0CapB.values) : null,
+      l0StatusA: l0CapA.status,
+      l0StatusB: l0CapB.status,
+      matrixReady: !!embedMatrix,
+      cell419_38: embedMatrix ? embedMatrix[26854] : null,
+      matrixBytes: embedMatrix ? embedMatrix.byteLength : 0,
+    };
+  }, [embeddingOpen, embeddingIdA, embeddingIdB, embeddingPosA, embeddingPosB, embeddingDim, embedRowA, embedRowB, l0CapA, l0CapB, embedMatrix]);
   const stage = explorerSelected?.stage ?? globalStages[explorerNodeId ?? ""];
   const activePosition = dataSide==="B"?inspectPosB:inspectPosA;
   const visiblePosition=dataSide==="diff"?Math.min(inspectPosA,inspectPosB):activePosition;
@@ -646,7 +706,8 @@ export function App() {
     return {lod:explorerLod,block:explorerBlock,nodeId:explorerNodeId,head:explorerHead,detail:explorerDetail,
       camera:explorerViewCamera.current,flat:matrixPickedFlat,rankingCandidate,rankingLimit,distView,distVisualScale,mode:viewMode,selection,side:dataSide,
       term:traceTermIndex,diffOpen,diffCursor,diffHits,diffNext,diffStatus,diffScope,diffMetric,diffRelative,diffRow,diffCol,
-      vocabularyOpen,vocabularySelected,vocabularyView,positionA,positionB,linkMode,encoding,scroll:document.querySelector(".gc-explorer-inspector-col")?.scrollTop??0};
+      vocabularyOpen,vocabularySelected,vocabularyView,positionA,positionB,linkMode,encoding,scroll:document.querySelector(".gc-explorer-inspector-col")?.scrollTop??0,
+      embeddingOpen,embeddingIdA,embeddingIdB,embeddingPosA,embeddingPosB,embeddingDim,embeddingMatrixMode};
   }
   type Visit = ReturnType<typeof snapshot>;
   const history = useRef<{past:Visit[],future:Visit[]}>({past:[],future:[]});
@@ -658,6 +719,9 @@ export function App() {
   }
   function restore(v:Visit){
     setVocabularyOpen(v.vocabularyOpen);setVocabularySelected(v.vocabularySelected);
+    setEmbeddingOpen(!!v.embeddingOpen);setEmbeddingIdA(v.embeddingIdA ?? null);setEmbeddingIdB(v.embeddingIdB ?? null);
+    setEmbeddingPosA(v.embeddingPosA ?? null);setEmbeddingPosB(v.embeddingPosB ?? null);setEmbeddingDim(v.embeddingDim ?? null);
+    setEmbeddingMatrixMode(v.embeddingMatrixMode ?? "overview");
     setVocabularyView({
       surface: v.vocabularyView?.surface ?? "3d",
       query: v.vocabularyView?.query ?? "",
@@ -689,9 +753,71 @@ export function App() {
     restore(frame);
   }
   function explorerBack(){visit();}
-  function onExplorerSelect(n:ModelNode|null){
-    if(vocabularyOpen) remember();
+  function seedEmbeddingFromInspect() {
+    const idsA = embeddingIdsA;
+    const idsB = embeddingIdsB;
+    const idA = idsA?.[inspectPosA] ?? null;
+    const idB = idsB?.[inspectPosB] ?? null;
+    setEmbeddingIdA(idA);
+    setEmbeddingIdB(idB);
+    setEmbeddingPosA(idA == null ? null : inspectPosA);
+    setEmbeddingPosB(idB == null ? null : inspectPosB);
+  }
+  function openEmbeddingLookup(tokenId?: number | null, dim?: number | null) {
+    remember();
     setVocabularyOpen(false);
+    setEmbeddingOpen(true);
+    setViewMode("explorer");
+    setExplorerDetail(null);
+    if (tokenId != null) {
+      setEmbeddingIdA(tokenId);
+      setEmbeddingIdB(tokenId);
+      setEmbeddingPosA(resolvePromptPosition(embeddingIdsA, tokenId, embeddingPosA, inspectPosA));
+      setEmbeddingPosB(resolvePromptPosition(embeddingIdsB, tokenId, embeddingPosB, inspectPosB));
+      setVocabularySelected(tokenId);
+    } else if (embeddingIdA == null && embeddingIdB == null) {
+      seedEmbeddingFromInspect();
+    }
+    if (dim != null) setEmbeddingDim(dim);
+    setEmbeddingFitToken((t) => t + 1);
+  }
+  function selectEmbeddingVocab(id: number) {
+    setVocabularySelected(id);
+    setEmbeddingIdA(id);
+    setEmbeddingIdB(id);
+    setEmbeddingPosA(resolvePromptPosition(embeddingIdsA, id, embeddingPosA, inspectPosA));
+    setEmbeddingPosB(resolvePromptPosition(embeddingIdsB, id, embeddingPosB, inspectPosB));
+  }
+  function selectEmbeddingPrompt(side: "A" | "B", position: number) {
+    const ids = side === "B" ? embeddingIdsB : embeddingIdsA;
+    const id = ids?.[position];
+    if (id == null) return;
+    pickInspectToken(side, position);
+    if (side === "A") {
+      setEmbeddingPosA(position);
+      setEmbeddingIdA(id);
+    } else {
+      setEmbeddingPosB(position);
+      setEmbeddingIdB(id);
+    }
+    setVocabularySelected(id);
+  }
+  function openEmbeddingL0() {
+    remember();
+    setEmbeddingOpen(false);
+    setVocabularyOpen(false);
+    setViewMode("explorer");
+    setExplorerLod(2);
+    setExplorerBlock(0);
+    setExplorerNodeId("block/0/0");
+    setExplorerDetail(null);
+    if (embeddingDim != null) setSelection({ layer: 0, dim: embeddingDim });
+    setEmbeddingFitToken((t) => t + 1);
+  }
+  function onExplorerSelect(n:ModelNode|null){
+    if(vocabularyOpen || embeddingOpen) remember();
+    setVocabularyOpen(false);
+    setEmbeddingOpen(false);
     setExplorerNodeId(n?.id??null);
     if(n?.layer!=null)setAttLayer(n.layer);
     if(n && n.kind!=="group"){
@@ -704,6 +830,7 @@ export function App() {
   }
   function base(lod:0|1|2,block:number|null,id:string|null,save=true){
     setVocabularyOpen(false);
+    setEmbeddingOpen(false);
     if(save)remember();
     setPendingOperation(null);
     setExplorerLod(lod);setExplorerBlock(lod===2?block:null);setExplorerNodeId(id);
@@ -890,6 +1017,39 @@ export function App() {
       weightId:spec.weightId,layer:Math.max(0,explorerDetail.tensor.layer),r0:0,r1:spec.rows,c0:0,c1:spec.cols});
     return ()=>worker.removeEventListener("message",listener);
   },[weightOwner,loading]);
+
+  useEffect(() => {
+    const key = embedCacheKey(EMBED_MODEL_KEY, EMBED_ASSET_VERSION);
+    if (embedMatrix && embedMatrixKey.current === key) return;
+    const worker = workerRef.current;
+    if (!embeddingOpen || !worker || loading) return;
+    const requestId = ++reqId.current;
+    embedRequest.current = requestId;
+    const listener = (e: MessageEvent<WorkerOut>) => {
+      const m = e.data;
+      if (m.type !== "inspectTensor" || m.requestId !== requestId) return;
+      worker.removeEventListener("message", listener);
+      if (embedRequest.current !== requestId) return;
+      if (m.ok && m.data && m.data.length === EMBED_VOCAB * EMBED_DIM) {
+        embedMatrixKey.current = key;
+        setEmbedMatrix(m.data);
+      }
+    };
+    worker.addEventListener("message", listener);
+    worker.postMessage({
+      type: "inspectTensor",
+      requestId,
+      runId: runIdRef.current,
+      revision: requestId,
+      weightId: EMBED_WEIGHT_ID,
+      layer: EMBED_WEIGHT_LAYER,
+      r0: 0,
+      r1: EMBED_VOCAB,
+      c0: 0,
+      c1: EMBED_DIM,
+    });
+    return () => worker.removeEventListener("message", listener);
+  }, [embeddingOpen, loading, embedMatrix]);
 
   useEffect(() => {
     if (shellMode !== "compare" || !result?.ok || !workerRef.current || result.sessionIdA == null) return;
@@ -1585,7 +1745,7 @@ export function App() {
             style={{ "--gc-tree-width": treeWidth == null ? undefined : `${treeWidth}px`, "--gc-inspector-width": inspectorWidth == null ? undefined : `${inspectorWidth}px` } as CSSProperties}
             data-testid="unified-shell">
             <aside className="gc-explorer-nav-col" aria-label="Explorer tree">
-              <div className="gc-vocab-entry"><span>Input</span><button type="button" onClick={()=>{remember();setVocabularyOpen(true);setVocabularyView(v=>({...v,surface:v.surface??"3d"}));setVocabularyFitToken(t=>t+1);setViewMode("explorer");}}>Vocabulary</button></div>
+              <div className="gc-vocab-entry"><span>Input</span><button type="button" onClick={()=>{remember();setEmbeddingOpen(false);setVocabularyOpen(true);setVocabularyView(v=>({...v,surface:v.surface??"3d"}));setVocabularyFitToken(t=>t+1);setViewMode("explorer");}}>Vocabulary</button><button type="button" data-testid="open-embedding" onClick={()=>openEmbeddingLookup()}>Embedding</button></div>
               <ExplorerGraph
                 lod={explorerLod}
                 expandedBlock={explorerBlock}
@@ -1628,6 +1788,27 @@ export function App() {
             </aside>
             {divider("tree")}
             <section className="scene-stage" aria-label="Explorer 3D">
+              {embedding3dActive ? (
+                <EmbeddingChrome
+                  visible
+                  side={dataSide}
+                  matrixMode={embeddingMatrixMode}
+                  onMatrixMode={setEmbeddingMatrixMode}
+                  onFit={() => setEmbeddingFitToken((t) => t + 1)}
+                  onReset={() => setEmbeddingResetToken((t) => t + 1)}
+                  onFocusStation={setEmbeddingFocus}
+                  scaleM={embedScaleM}
+                  tokenId={dataSide === "B" ? embeddingIdB : embeddingIdA}
+                  tokenIdB={embeddingIdB}
+                  tokenText={(() => {
+                    const id = dataSide === "B" ? embeddingIdB : embeddingIdA;
+                    return id == null ? null : vocabulary?.[id]?.display ?? null;
+                  })()}
+                  dim={embeddingDim}
+                  l0Status={embedL0Status}
+                  weightsReady={!!embedMatrix}
+                />
+              ) : null}
               {dist3dActive && distStage && distField ? (
                 <DistributionChrome
                   visible
@@ -1659,7 +1840,7 @@ export function App() {
                   }
                 }}
               />
-              <VocabularyLabelOverlay visible={vocabulary3dActive || dist3dActive} />
+              <VocabularyLabelOverlay visible={vocabulary3dActive || dist3dActive || embedding3dActive} />
               <VocabularyPanel view={vocabularyView} onView={setVocabularyView} visible={vocabularyOpen && vocabularyView.surface === "table"} entries={vocabulary} idsA={vocabularyIdsA} idsB={vocabularyIdsB} selected={vocabularySelected} onSelect={setVocabularySelected} />
               {shellMode === "generate" ? (
                 <InspectionDataSource
@@ -1670,7 +1851,7 @@ export function App() {
                   state={inspectionState}
                 />
               ) : null}
-              {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" && !vocabulary3dActive && !dist3dActive ? (
+              {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" && !vocabulary3dActive && !dist3dActive && !embedding3dActive ? (
                 <VisualizationLegend
                   matrixScale={viewMode === "explorer" ? matrix?.scale : undefined}
                   encoding={encoding}
@@ -1736,7 +1917,44 @@ export function App() {
                   fitMinZ: distFitRange.minZ,
                   fitMaxZ: distFitRange.maxZ,
                 } : undefined}
-                explorer={viewMode === "explorer" && !vocabulary3dActive && !dist3dActive ? {
+                embedding={embedding3dActive ? {
+                  active: true,
+                  entries: vocabulary,
+                  idsA: embeddingIdsA,
+                  idsB: embeddingIdsB,
+                  labelsA: embeddingLabelsA,
+                  labelsB: embeddingLabelsB,
+                  side: dataSide,
+                  selectedIdA: embeddingIdA,
+                  selectedIdB: embeddingIdB,
+                  positionA: embeddingPosA,
+                  positionB: embeddingPosB,
+                  dim: embeddingDim,
+                  matrix: embedMatrix,
+                  matrixMode: embeddingMatrixMode,
+                  snapA: snapAView,
+                  snapB: snapBView,
+                  fitToken: embeddingFitToken,
+                  resetToken: embeddingResetToken,
+                  focusStation: embeddingFocus,
+                  onFocusConsumed: () => setEmbeddingFocus(null),
+                  onSelectPrompt: selectEmbeddingPrompt,
+                  onSelectVocab: selectEmbeddingVocab,
+                  onSelectCell: (row, col) => {
+                    setEmbeddingDim(col);
+                    if (dataSide !== "B") {
+                      setEmbeddingIdA(row);
+                      setEmbeddingPosA(resolvePromptPosition(embeddingIdsA, row, embeddingPosA, inspectPosA));
+                    }
+                    if (dataSide !== "A") {
+                      setEmbeddingIdB(row);
+                      setEmbeddingPosB(resolvePromptPosition(embeddingIdsB, row, embeddingPosB, inspectPosB));
+                    }
+                    setVocabularySelected(row);
+                  },
+                  onSelectDim: (j) => setEmbeddingDim(current => current === j ? null : j),
+                } : undefined}
+                explorer={viewMode === "explorer" && !vocabulary3dActive && !dist3dActive && !embedding3dActive ? {
                   lod: explorerLod,
                   expandedLayer: explorerBlock,
                   onLodChange: setExplorerLod,
@@ -1791,8 +2009,51 @@ export function App() {
             </section>
             {divider("inspector")}
             <aside className="gc-explorer-inspector-col" aria-label="Component inspector">
-              {vocabularyOpen && <VocabularyInspector entry={vocabularySelected == null ? null : vocabulary?.[vocabularySelected] ?? null} idsA={vocabularyIdsA} idsB={vocabularyIdsB} matchesFilter={vocabularySelected == null || !vocabulary?.[vocabularySelected] ? true : filterVocabularyEntries([vocabulary[vocabularySelected]], vocabularyView.query, vocabularyView.filter, vocabUsageForFocus).length === 1} canRank={!!(displayed?.A.snapshot || displayed?.B.snapshot)} canEmbed={vocabularySelected != null} onRanking={(stage)=>{remember();setVocabularyOpen(false);setViewMode("explorer");setExplorerLod(1);setExplorerNodeId(`output/${stage}`);setExplorerDetail(null);setRankingCandidate(vocabularySelected);}} onEmbedding={()=>{if(vocabularySelected==null)return; const n=nodeById(model,"embedding/table"); if(n){openMatrixDetail(n);setMatrixPickedFlat(vocabularySelected * 64);}}} />}
-              <div style={{display:vocabularyOpen?"none":undefined}}>
+              {vocabularyOpen && <VocabularyInspector entry={vocabularySelected == null ? null : vocabulary?.[vocabularySelected] ?? null} idsA={vocabularyIdsA} idsB={vocabularyIdsB} matchesFilter={vocabularySelected == null || !vocabulary?.[vocabularySelected] ? true : filterVocabularyEntries([vocabulary[vocabularySelected]], vocabularyView.query, vocabularyView.filter, vocabUsageForFocus).length === 1} canRank={!!(displayed?.A.snapshot || displayed?.B.snapshot)} canEmbed={vocabularySelected != null} onRanking={(stage)=>{remember();setVocabularyOpen(false);setViewMode("explorer");setExplorerLod(1);setExplorerNodeId(`output/${stage}`);setExplorerDetail(null);setRankingCandidate(vocabularySelected);}} onEmbedding={()=>{if(vocabularySelected==null)return; openEmbeddingLookup(vocabularySelected);}} />}
+              {embeddingOpen && !vocabularyOpen ? (
+                <EmbeddingInspector
+                  tokenTextB={embeddingIdB == null ? null : vocabulary?.[embeddingIdB]?.display ?? null}
+                  tokenId={dataSide === "B" ? embeddingIdB : embeddingIdA}
+                  tokenIdB={embeddingIdB}
+                  tokenText={(() => {
+                    const id = dataSide === "B" ? embeddingIdB : embeddingIdA;
+                    return id == null ? null : vocabulary?.[id]?.display ?? null;
+                  })()}
+                  tokenClass={(() => {
+                    const id = dataSide === "B" ? embeddingIdB : embeddingIdA;
+                    return id == null ? null : vocabulary?.[id]?.tokenClass ?? null;
+                  })()}
+                  positionA={embeddingPosA}
+                  positionB={embeddingPosB}
+                  dim={embeddingDim}
+                  side={dataSide}
+                  embedA={embeddingDim != null ? embedRowA?.[embeddingDim] ?? null : null}
+                  embedB={embeddingDim != null ? embedRowB?.[embeddingDim] ?? null : null}
+                  l0A={embeddingDim != null ? l0CapA.values?.[embeddingDim] ?? null : null}
+                  l0B={embeddingDim != null ? l0CapB.values?.[embeddingDim] ?? null : null}
+                  l0StatusA={l0CapA.status}
+                  l0StatusB={l0CapB.status}
+                  deltaAvailable={displayed?.deltaAvailable ?? false}
+                  canL0={embeddingPosA != null || embeddingPosB != null}
+                  onVocabulary={() => {
+                    remember();
+                    setEmbeddingOpen(false);
+                    setVocabularyOpen(true);
+                    setVocabularyView((v) => ({ ...v, surface: v.surface ?? "3d" }));
+                    setVocabularyFitToken((t) => t + 1);
+                  }}
+                  onL0={openEmbeddingL0}
+                  onOpenMatrix={() => {
+                    const n = nodeById(model, "embedding/table");
+                    const id = dataSide === "B" ? embeddingIdB : embeddingIdA;
+                    if (!n || id == null) return;
+                    setEmbeddingOpen(false);
+                    openMatrixDetail(n);
+                    setMatrixPickedFlat(id * 64 + (embeddingDim ?? 0));
+                  }}
+                />
+              ) : null}
+              <div style={{display:vocabularyOpen || embeddingOpen ?"none":undefined}}>
               {shellMode === "generate" ? (
                 <InspectionDataSource
                   surface="inspector"

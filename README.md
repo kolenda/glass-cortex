@@ -18,6 +18,7 @@ No installation or API key required.
 - Explore transformer components and activations in an interactive 3D scene, from layers down to individual computations.
 - Compare two prompts using side A, side B and Δ (B − A), or inspect positions along a generation timeline.
 - Inspect attention by layer, head and token, and examine model weights, activations and contributions.
+- Explore the vocabulary and output distribution in 3D, and trace a token’s embedding row through its 64 components to the captured input of layer L0.
 - Compute sensitivity on demand and display selected connections between layers in Fibers.
 - Run inference locally in the browser with WebAssembly; no inference backend is required.
 
