@@ -82,6 +82,7 @@ const listeners = new Set<() => void>();
 export function overlayReserved(width: number, height: number): LabelRect[] {
   const canvas = document.querySelector(".glass-canvas") as HTMLElement | null;
   const el =
+    document.querySelector("[data-testid='output-chrome']") ??
     document.querySelector("[data-testid='embedding-chrome']") ??
     document.querySelector("[data-testid='distribution-chrome']") ??
     document.querySelector("[data-testid='vocabulary-chrome']");

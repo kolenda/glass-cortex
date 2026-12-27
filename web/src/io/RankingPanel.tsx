@@ -4,9 +4,9 @@ import type { PositionSnapshot } from "../inspection/types.ts";
 import { rankingFromSnapshot } from "./ranking.ts";
 import "./ranking.css";
 
-type Props = { vocabulary: VocabularyEntry[] | null; onVocabulary: (id:number)=>void; stage: "logit" | "probability"; a: PositionSnapshot | null; b: PositionSnapshot | null; side: "A" | "B" | "diff"; deltaAvailable: boolean; selected: number | null; onSelect: (id: number) => void; onExplain: (id: number, kind: "logit" | "probability") => void; limit?: number; onLimit?: (n: number) => void };
+type Props = { onProjection: (id:number)=>void; vocabulary: VocabularyEntry[] | null; onVocabulary: (id:number)=>void; stage: "logit" | "probability"; a: PositionSnapshot | null; b: PositionSnapshot | null; side: "A" | "B" | "diff"; deltaAvailable: boolean; selected: number | null; onSelect: (id: number) => void; onExplain: (id: number, kind: "logit" | "probability") => void; limit?: number; onLimit?: (n: number) => void };
 const fmt = (n: number) => n.toPrecision(7);
-export function RankingPanel({vocabulary,onVocabulary,stage,a,b,side,deltaAvailable,selected,onSelect,onExplain,limit: limitProp, onLimit}: Props) {
+export function RankingPanel({onProjection,vocabulary,onVocabulary,stage,a,b,side,deltaAvailable,selected,onSelect,onExplain,limit: limitProp, onLimit}: Props) {
   const [localLimit, setLocalLimit] = useState(5);
   const limit = limitProp ?? localLimit;
   const setLimit = (n: number) => { onLimit?.(n); if (limitProp == null) setLocalLimit(n); };
@@ -45,7 +45,7 @@ export function RankingPanel({vocabulary,onVocabulary,stage,a,b,side,deltaAvaila
           <span className="gc-ranking-name"><strong>{vocabulary?.[id]?.display || (vocabulary ? "∅" : `ID ${id}`)}</strong><small>#{side === "diff" ? `${ra!.rankById[id]}/${rb!.rankById[id]}` : current!.rankById[id]} · ID {id}</small></span><span className={`gc-ranking-bar ${signed ? "signed" : "probability"}`}><i className={v < 0 ? "negative" : "positive"} style={{left: signed ? v < 0 ? `${50-width}%` : "50%" : "0%", width:`${width}%`}} /></span><span>{v>=0&&signed?"+":""}{stage === "logit" ? v.toFixed(2) : v.toPrecision(4)}</span>
         </button>;
       })}</div>
-      {selected != null && <div className="gc-ranking-detail" data-testid="ranking-selection"><strong>Candidate ID {selected}{vocabulary && ` · ${vocabulary[selected]?.display || "∅"}`}</strong><table><thead><tr><th>Parameter</th>{side !== "B" && <th>A</th>}{side !== "A" && <th>B</th>}</tr></thead><tbody>{detailRows.map(([name,get])=><tr key={name}><th>{name}</th>{side !== "B" && <td>{ra ? get(ra) : "—"}</td>}{side !== "A" && <td>{rb ? get(rb) : "—"}</td>}</tr>)}</tbody></table>{side === "diff" && ra && rb && <div><strong>ΔP {fmt((rb.dist.probs[selected]-ra.dist.probs[selected])*100)} p.p.</strong> · Δ logit {fmt(rb.dist.logits[selected]-ra.dist.logits[selected])}</div>}<button onClick={()=>onExplain(selected,"logit")}>Explain logit</button><button onClick={()=>onExplain(selected,"probability")}>Explain probability</button>{vocabulary && <button onClick={()=>onVocabulary(selected)}>Vocabulary entry</button>}</div>}
+      {selected != null && <div className="gc-ranking-detail" data-testid="ranking-selection"><strong>Candidate ID {selected}{vocabulary && ` · ${vocabulary[selected]?.display || "∅"}`}</strong><table><thead><tr><th>Parameter</th>{side !== "B" && <th>A</th>}{side !== "A" && <th>B</th>}</tr></thead><tbody>{detailRows.map(([name,get])=><tr key={name}><th>{name}</th>{side !== "B" && <td>{ra ? get(ra) : "—"}</td>}{side !== "A" && <td>{rb ? get(rb) : "—"}</td>}</tr>)}</tbody></table>{side === "diff" && ra && rb && <div><strong>ΔP {fmt((rb.dist.probs[selected]-ra.dist.probs[selected])*100)} p.p.</strong> · Δ logit {fmt(rb.dist.logits[selected]-ra.dist.logits[selected])}</div>}<button onClick={()=>onProjection(selected)}>Projection 3D</button><button onClick={()=>onExplain(selected,"logit")}>Explain logit</button><button onClick={()=>onExplain(selected,"probability")}>Explain probability</button>{vocabulary && <button onClick={()=>onVocabulary(selected)}>Vocabulary entry</button>}</div>}
     </>}
   </section>;
 }

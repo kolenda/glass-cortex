@@ -62,6 +62,7 @@ export type DistributionGrid3DProps = {
   onHover: (id: number | null) => void;
   onFocusToken?: (id: number) => void;
   generateSelectedId: number | null;
+  overview?: boolean;
   visualScale: DistVisualScale;
 };
 
@@ -79,7 +80,7 @@ export function DistributionGrid3D({
   onHover,
   onFocusToken,
   generateSelectedId,
-  visualScale,
+  overview = false, visualScale,
 }: DistributionGrid3DProps) {
   const field = useMemo(
     () => buildDistributionField(stage, side, rankingA, rankingB, deltaAvailable, topN, visualScale),
@@ -94,8 +95,8 @@ export function DistributionGrid3D({
   const coreRef = useRef<InstancedMesh>(null);
   const glowRef = useRef<InstancedMesh>(null);
   const stemRef = useRef<InstancedMesh>(null);
-  const coreGeo = useMemo(() => new SphereGeometry(1, 14, 12), []);
-  const glowGeo = useMemo(() => new SphereGeometry(1, 10, 8), []);
+  const coreGeo = useMemo(() => new SphereGeometry(1, overview ? 7 : 14, overview ? 6 : 12), [overview]);
+  const glowGeo = useMemo(() => new SphereGeometry(1, overview ? 6 : 10, overview ? 4 : 8), [overview]);
   const stemGeo = useMemo(() => new CylinderGeometry(1, 1, 1, 6, 1, true), []);
   const coreMat = useMemo(
     () => new MeshBasicMaterial({ transparent: true, toneMapped: false, depthWrite: true, color: "#ffffff" }),
@@ -315,7 +316,7 @@ export function DistributionGrid3D({
           </mesh>
         </Billboard>
       ) : null}
-      <DistributionLabels
+      {!overview && <DistributionLabels
         field={field}
         entries={entries}
         selected={selected}
@@ -323,7 +324,7 @@ export function DistributionGrid3D({
         emphasize={emphasize}
         stage={stage}
         side={side}
-      />
+      />}
     </group>
   );
 }

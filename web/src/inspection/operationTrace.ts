@@ -27,6 +27,7 @@ export type OperationTrace = {
   reconstructed?: number;
   operands: TraceOperand[];
   steps: TraceStep[];
+  rms?: { meanSquare: number; epsilon: number; invRms: number; scale: number; input: number; square: number };
   terms?: number[];
   prefixes?: number[];
   /** Inputs already read for a linear row. Display only; the sum stays in `terms`. */

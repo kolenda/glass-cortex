@@ -1,0 +1,18 @@
+.gc-vocab-chrome.gc-output button {pointer-events:auto}
+.gc-output > div {display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.gc-output > div + div {margin-top:4px}
+.gc-output button,.gc-out-inspector button {font-size:12px;padding:5px 7px}
+.gc-output button[aria-pressed=true],.gc-extremes button[aria-pressed=true] {border-color:#59e8dc;color:#98fff4;background:#153443}
+.gc-output strong {margin-right:5px}
+.gc-output .gc-embed-note {font-size:12px;white-space:pre-wrap}
+.gc-out-fields {display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;color:#90f3ed}
+.gc-out-fields input {width:54px;padding:4px;color:white;background:#101b2d;border:1px solid #415670;border-radius:4px}
+.gc-out-inspector details {margin:8px 0;overflow-wrap:anywhere}
+.gc-extremes {margin:9px 0;display:grid;grid-template-columns:1fr 1fr;gap:4px}
+.gc-extremes div {display:grid;color:#57e7d5}
+.gc-extremes div+div {color:#ffd16b}
+.gc-extremes button {color:inherit;margin:2px 0;font-variant-numeric:tabular-nums}
+.gc-extremes small {grid-column:span 2;color:#b4c6d6}
+.gc-out-inspector table {table-layout:fixed}
+.gc-out-inspector th:first-child {width:61px}
+.gc-out-inspector td {font-size:11px;letter-spacing:-.25px}

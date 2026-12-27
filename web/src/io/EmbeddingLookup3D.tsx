@@ -90,7 +90,7 @@ export type EmbeddingLookup3DProps = {
   onSelectDim: (dim: number) => void;
 };
 
-function GlassPlate({
+export function GlassPlate({
   width,
   height,
   position,
@@ -115,7 +115,7 @@ function GlassPlate({
 
 type Point = [number, number, number];
 
-function FiberLines({ pairs, values, scaleM = 1, selected = null, color, source = false }: {
+export function FiberLines({ pairs, values, scaleM = 1, selected = null, color, source = false }: {
   pairs: { a: Point; b: Point }[];
   values?: Float32Array | null;
   scaleM?: number;
@@ -159,7 +159,7 @@ function FiberLines({ pairs, values, scaleM = 1, selected = null, color, source 
   );
 }
 
-function TraceMarker({ point, radius, color }: { point: Point; radius: number; color: Color }) {
+export function TraceMarker({ point, radius, color }: { point: Point; radius: number; color: Color }) {
   return (
     <Billboard position={point}>
       <group renderOrder={20}>
@@ -176,7 +176,7 @@ function TraceMarker({ point, radius, color }: { point: Point; radius: number; c
   );
 }
 
-function ComponentPanel({
+export function ComponentPanel({
   values,
   scaleM,
   selected,
@@ -380,54 +380,7 @@ export function EmbeddingLookup3D(props: EmbeddingLookup3DProps) {
   const l0Status: L0Status = side === "diff" ? (l0Delta ? "captured" : "unavailable") : side === "B" ? l0B.status : l0A.status;
   const scaleM = useMemo(() => Math.max(maxAbsOf(matrix), 1e-6), [matrix]);
 
-  const tex = useMemo(() => {
-    if (!matrix) return null;
-    const t = new DataTexture(matrix, EMBED_DIM, EMBED_VOCAB, RedFormat, FloatType);
-    t.magFilter = NearestFilter;
-    t.minFilter = NearestFilter;
-    t.needsUpdate = true;
-    t.flipY = false;
-    t.generateMipmaps = false;
-    return t;
-  }, [matrix]);
-  useEffect(() => () => tex?.dispose(), [tex]);
-
-  const heatMat = useMemo(() => {
-    if (!tex) return null;
-    return new ShaderMaterial({
-      uniforms: {
-        uMap: { value: tex },
-        uMax: { value: 1 },
-        uRow0: { value: 0 },
-        uRow1: { value: EMBED_VOCAB },
-        uRows: { value: EMBED_VOCAB },
-        uCols: { value: EMBED_DIM },
-        uSelRowA: { value: -1 },
-        uSelRowB: { value: -1 },
-        uSelCol: { value: -1 },
-        uHasB: { value: 0 },
-      },
-      vertexShader: EMBED_HEATMAP_VERT,
-      fragmentShader: EMBED_HEATMAP_FRAG,
-      transparent: true,
-      toneMapped: false,
-      side: DoubleSide,
-    });
-  }, [tex]);
-  useEffect(() => () => heatMat?.dispose(), [heatMat]);
-  useEffect(() => {
-    if (!heatMat) return;
-    const { r0, r1 } = matrixRowWindow(matrixMode, selectedId, EMBED_VOCAB, windowRowB);
-    heatMat.uniforms.uMax.value = scaleM;
-    heatMat.uniforms.uRow0.value = r0;
-    heatMat.uniforms.uRow1.value = r1;
-    heatMat.uniforms.uSelRowA.value = selectedId ?? -1;
-    heatMat.uniforms.uSelRowB.value = selectedIdB ?? -1;
-    heatMat.uniforms.uSelCol.value = dim ?? -1;
-    heatMat.uniforms.uHasB.value = side === "diff" ? 1 : 0;
-
-  }, [heatMat, matrixMode, selectedId, selectedIdA, selectedIdB, dim, scaleM, side, tex, windowRowB]);
-
+  const heatMat = useSharedHeatmap(matrix,matrixMode,selectedId,dim,scaleM,windowRowB,selectedIdB);
   const size = matrixSize(matrixMode);
   const promptToVocab = useMemo(() => {
     const pairs: { a: [number, number, number]; b: [number, number, number] }[] = [];
@@ -798,4 +751,57 @@ function EmbeddingLabels({
   });
   useEffect(() => () => setVocabularyLabels([]), []);
   return null;
+}
+
+export function useSharedHeatmap(matrix: Float32Array|null, matrixMode: MatrixViewMode, selectedId:number|null,
+  dim:number|null, scaleM:number, windowRowB:number|null=null, selectedIdB:number|null=null) {
+  const tex = useMemo(() => {
+    if (!matrix) return null;
+    const t = new DataTexture(matrix, EMBED_DIM, EMBED_VOCAB, RedFormat, FloatType);
+    t.magFilter = NearestFilter;
+    t.minFilter = NearestFilter;
+    t.needsUpdate = true;
+    t.flipY = false;
+    t.generateMipmaps = false;
+    return t;
+  }, [matrix]);
+  useEffect(() => () => tex?.dispose(), [tex]);
+
+  const heatMat = useMemo(() => {
+    if (!tex) return null;
+    return new ShaderMaterial({
+      uniforms: {
+        uMap: { value: tex },
+        uMax: { value: 1 },
+        uRow0: { value: 0 },
+        uRow1: { value: EMBED_VOCAB },
+        uRows: { value: EMBED_VOCAB },
+        uCols: { value: EMBED_DIM },
+        uSelRowA: { value: -1 },
+        uSelRowB: { value: -1 },
+        uSelCol: { value: -1 },
+        uHasB: { value: 0 },
+      },
+      vertexShader: EMBED_HEATMAP_VERT,
+      fragmentShader: EMBED_HEATMAP_FRAG,
+      transparent: true,
+      toneMapped: false,
+      side: DoubleSide,
+    });
+  }, [tex]);
+  useEffect(() => () => heatMat?.dispose(), [heatMat]);
+  useEffect(() => {
+    if (!heatMat) return;
+    const { r0, r1 } = matrixRowWindow(matrixMode, selectedId, EMBED_VOCAB, windowRowB);
+    heatMat.uniforms.uMax.value = scaleM;
+    heatMat.uniforms.uRow0.value = r0;
+    heatMat.uniforms.uRow1.value = r1;
+    heatMat.uniforms.uSelRowA.value = selectedId ?? -1;
+    heatMat.uniforms.uSelRowB.value = selectedIdB ?? -1;
+    heatMat.uniforms.uSelCol.value = dim ?? -1;
+    heatMat.uniforms.uHasB.value = windowRowB != null ? 1 : 0;
+
+  }, [heatMat, matrixMode, selectedId, selectedIdB, dim, scaleM, tex, windowRowB]);
+
+  return heatMat;
 }

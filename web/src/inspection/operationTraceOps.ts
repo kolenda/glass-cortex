@@ -13,7 +13,7 @@ import type { OperationTrace, TraceOperand, TraceServices, TraceStep } from "./o
 import type { PositionSnapshot, SessionInfo } from "./types";
 import { GC_WEIGHT_TOKEN_EMBED, GC_WEIGHT_W1, GC_WEIGHT_W2, GC_WEIGHT_W3, GC_WEIGHT_WK, GC_WEIGHT_WO, GC_WEIGHT_WQ, GC_WEIGHT_WV } from "./types";
 
-const EPS = 1e-5;
+const EPS = f32(1e-5);
 const HEAD = 8;
 
 /** K/V capture and WK/WV weights use kv-head layout (32 rows), not query flat h*8+d. */
@@ -152,6 +152,7 @@ export function rmsnormTrace(snap: PositionSnapshot, layer: number, stage: numbe
     resultRef: { layer, stage, index: outIndex },
     resultValue: captured ?? y,
     captured: captured ?? undefined,
+    rms: { meanSquare: ss, epsilon: EPS, invRms: r, scale: scaleTile[0], input: x[outIndex], square: f32(x[outIndex] * x[outIndex]) },
     reconstructed: y,
     operands: [{ label: `x[${outIndex}]`, ref: { layer: inputLayer, stage: inputStage, index: outIndex }, value: x[outIndex], provenance: "Captured" }],
     steps: [{ operator: "rmsnorm", label: `ss=${ss}, r=${r}`, value: r, provenance: "Derived" }],

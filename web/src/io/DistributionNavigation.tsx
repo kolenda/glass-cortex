@@ -58,6 +58,7 @@ export function DistributionNavigation({
   const { camera, controls, gl, size } = useThree();
   const cam = camera as PerspectiveCamera;
   const ctl = controls as { target: Vector3; update: () => void } | null;
+  const painted = useRef(false);
   const lastFit = useRef(-1);
   const lastView = useRef<DistView | null>(null);
   const lastScale = useRef<string | null>(null);
@@ -116,7 +117,9 @@ export function DistributionNavigation({
       explorerViewCamera.suspended = explorerViewCamera.current;
     }
     return () => {
-      if (!explorerViewCamera.restore && explorerViewCamera.suspended) {
+      // StrictMode replays mount effects before the first frame. That cleanup
+      // is not a departure and must not overwrite the history pose.
+      if (painted.current && !explorerViewCamera.restore && explorerViewCamera.suspended) {
         explorerViewCamera.restore = explorerViewCamera.suspended;
       }
       explorerViewCamera.suspended = null;
@@ -134,9 +137,19 @@ export function DistributionNavigation({
     lastFit.current = fitToken;
     lastView.current = view;
     lastScale.current = visualScaleKey;
+    if (explorerViewCamera.restore) {
+      const pose = explorerViewCamera.restore;
+      explorerViewCamera.restore = null;
+      cam.position.fromArray(pose.position);
+      cam.fov = DIST_VIEWS[view].fov;
+      cam.updateProjectionMatrix();
+      applyPose(new Vector3(...pose.target));
+      return;
+    }
     if (shouldFit) {
       fitAll();
-      requestAnimationFrame(() => fitAll());
+      const frame = requestAnimationFrame(fitAll);
+      return () => cancelAnimationFrame(frame);
     }
   }, [enabled, fitToken, view, visualScaleKey, cam, ctl, fitMinZ, fitMaxZ]);
 
@@ -191,6 +204,7 @@ export function DistributionNavigation({
 
   useFrame(() => {
     if (!enabled || !ctl) return;
+    painted.current = true;
     explorerViewCamera.current = {
       position: cam.position.toArray() as [number, number, number],
       target: ctl.target.toArray() as [number, number, number],

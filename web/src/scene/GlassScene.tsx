@@ -11,6 +11,7 @@ import {
   Color,
   DirectionalLight,
 } from "three";
+import { OutputScene, type OutputProps } from "../io/OutputScene";
 import { CameraExportBridge } from "./CameraExport";
 import type { RunResult } from "../worker/types";
 import { buildFiberList, sensAt } from "../sensitivity";
@@ -175,6 +176,7 @@ type Props = {
   deltaAvailable?: boolean;
   vocabulary?: VocabularySceneBinding;
   distribution?: DistributionSceneBinding;
+  output?: OutputProps;
   embedding?: EmbeddingSceneBinding;
 };
 
@@ -237,7 +239,7 @@ function SceneContent(props: Props) {
   const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
   const embed3d = !!(!vocab3d && props.embedding?.active);
   const dist3d = !!(!vocab3d && !embed3d && props.distribution?.active);
-  const isolated3d = vocab3d || embed3d || dist3d;
+  const isolated3d = !!props.output || vocab3d || embed3d || dist3d;
   // The R3F root may commit later than the DOM. Retire the old run before
   // its next draw, even while the replacement scene is still being built.
   const dataGroup = useRef<import("three").Group>(null);
@@ -324,6 +326,7 @@ function SceneContent(props: Props) {
       <Environment disableFog={isolated3d} />
       {!ortho && !isolated3d && <GlassFloor />}
       <group ref={dataGroup}>
+      {props.output && <OutputScene {...props.output} />}
       {vocab3d && props.vocabulary ? (
         <VocabularyGrid3D
           entries={props.vocabulary.entries}
@@ -610,7 +613,7 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
       camera={ortho ? { manual: true } : { position: [0, 1.5, 14], fov: 19 }}
       dpr={dpr}
       onPointerMissed={() => {
-        if (!props.explorer && !vocab3d && !dist3d && !embed3d) props.onSelect(null);
+        if (!props.output && !props.explorer && !vocab3d && !dist3d && !embed3d) props.onSelect(null);
       }}
       gl={{
         antialias: true,
@@ -626,7 +629,7 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
     >
       <CameraFraming
         resetToken={props.cameraResetToken}
-        disabled={(!ortho && !!props.explorer) || vocab3d || dist3d || embed3d}
+        disabled={!!props.output || (!ortho && !!props.explorer) || vocab3d || dist3d || embed3d}
       />
       <CameraExportBridge />
       <ToneMappingSync />
