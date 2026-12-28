@@ -1,6 +1,8 @@
 import { VocabularyPanel, VocabularyInspector, type VocabularyView } from "./io/VocabularyPanel";
 import { VocabularyExplorerChrome } from "./io/VocabularyExplorerChrome";
 import { VocabularyLabelOverlay } from "./io/VocabularyLabelOverlay";
+import { InputChrome, InputInspector, useInputPanel } from "./io/InputPanel";
+import { inputSource, type Accepted, type Submission } from "./io/inputSource";
 import { buildVocabularyUsage, filterVocabularyEntries } from "./io/vocabularyFilter";
 import { parseVocabulary, type VocabularyEntry } from "./io/vocabulary";
 import { OutputChrome, OutputInspector, type OutputPanelProps } from "./io/OutputPanel";
@@ -150,6 +152,9 @@ export function App() {
   }, [explorerDetail]);
   const [matrixPickedFlat, setMatrixPickedFlat] = useState<number | null>(null);
   const [vocabulary, setVocabulary] = useState<VocabularyEntry[] | null>(null);
+  const [inputOpen,setInputOpen]=useState(false);
+  const pendingInput=useRef<Submission|null>(null);
+  const [acceptedInput,setAcceptedInput]=useState<Accepted|null>(null);
   const [vocabularyOpen, setVocabularyOpen] = useState(false);
   const [vocabularyView, setVocabularyView] = useState<VocabularyView>({query:"",filter:"all",scroll:0,surface:"3d"});
   const [vocabularyFitToken, setVocabularyFitToken] = useState(0);
@@ -242,6 +247,7 @@ export function App() {
   }, [explorerNodeId]);
 
   useEffect(() => {
+    pendingInput.current=null;setAcceptedInput(null);
     setVocabulary(null);setEmbedMatrix(null);setFinalScales(null);
     const w = new InferenceWorker();
     workerRef.current = w;
@@ -362,6 +368,10 @@ export function App() {
         return;
       }
       if (msg.type === "compare") {
+        const submitted=pendingInput.current;
+        if(!submitted||submitted.runId!==msg.runId||submitted.requestId!==msg.requestId||workerRef.current!==w)return;
+        pendingInput.current=null;
+        setAcceptedInput(null);
         setRunning(false);
         setProgress(null);
         if (!msg.ok) {
@@ -388,6 +398,7 @@ export function App() {
             labelsA: msg.a.tokenLabels,
             labelsB: msg.b.tokenLabels,
           };
+          setAcceptedInput({...submitted,sessions:{A:msg.sessionIdA,B:msg.sessionIdB},ids:{A:msg.a.ids,B:msg.b.ids}});
           compareBundleRef.current = bundle;
           if (shellModeRef.current === "compare") {
             coordinatorRef.current?.setMode("compare");
@@ -459,6 +470,36 @@ export function App() {
   const embeddingIdsB = shellMode === "compare" ? (result?.b?.ids ?? vocabularyIdsB) : vocabularyIdsB;
   const embeddingLabelsA = (shellMode === "compare" ? result?.a?.tokenLabels : null) ?? displayed?.A.prefixLabels ?? null;
   const embeddingLabelsB = (shellMode === "compare" ? result?.b?.tokenLabels : null) ?? displayed?.B.prefixLabels ?? null;
+  const inputActive=inputOpen && viewMode==="explorer" && !vocabularyOpen && !embeddingOpen && !explorerDetail && !outputView;
+  function submittedSource(side:"A"|"B",enabled=inputActive){
+    const frame=displayed?.[side];
+    return enabled && frame?.source?.kind===shellMode
+      ?inputSource(side,frame.source,acceptedInput,timelineSnap,vocabularyRequest.current,frame.prefixIds):null;
+  }
+  const inputPanel=useInputPanel(submittedSource("A"),submittedSource("B"),dataSide,vocabulary,promptA,promptB,
+    (target,src,index,other)=>{
+      remember();setInputOpen(false);explorerViewCamera.restore=null;
+      const id=src.ids[index];
+      setVocabularySelected(id);
+      if(target==="vocabulary"){
+        setVocabularyView({query:"",filter:"all",surface:"3d",scroll:0});
+        setVocabularyOpen(true);setVocabularyFitToken(t=>t+1);
+      }else{
+        const chosen={src,index};
+        const a=src.side==="A"?chosen:other,b=src.side==="B"?chosen:other;
+        setEmbeddingPosA(a?.index??null);setEmbeddingPosB(b?.index??null);
+        setEmbeddingIdA(a?a.src.ids[a.index]:null);setEmbeddingIdB(b?b.src.ids[b.index]:null);
+        if(!other)setDataSide(src.side);
+        setEmbeddingOpen(true);setEmbeddingFitToken(t=>t+1);
+      }
+    },remember);
+  function openInput(station=0){
+    remember();explorerViewCamera.restore=null;explorerViewCamera.suspended=null;
+    setOutputView(null);setVocabularyOpen(false);setEmbeddingOpen(false);setViewMode("explorer");
+    setExplorerNodeId(["input/text","input/tokenizer","input/ids"][station===4?2:station===3?1:0]);
+    setExplorerLod(1);setExplorerDetail(null);setPendingOperation(null);setDiffOpen(false);
+    setInputOpen(true);inputPanel.open(station,submittedSource("A",true),submittedSource("B",true));
+  }
   const vocabulary3dActive = vocabularyOpen && vocabularyView.surface === "3d";
   const embedding3dActive = embeddingOpen && !vocabularyOpen;
   const distStage: DistStage | null =
@@ -466,7 +507,7 @@ export function App() {
     explorerNodeId === "output/softmax" ? "softmax" :
     explorerNodeId === "output/prediction" ? "prediction" : null;
   const outputActive = !!outputView && explorerNodeId?.startsWith("output") === true && !vocabularyOpen && !embeddingOpen && viewMode==="explorer" && !explorerDetail;
-  const dist3dActive = !outputActive && explorerDetail?.mode!=="operation" && !vocabularyOpen && !embeddingOpen && viewMode === "explorer" && distStage != null;
+  const dist3dActive = !inputActive && !outputActive && explorerDetail?.mode!=="operation" && !vocabularyOpen && !embeddingOpen && viewMode === "explorer" && distStage != null;
   const vocabUsageForFocus = useMemo(() => buildVocabularyUsage(vocabularyIdsA, vocabularyIdsB), [vocabularyIdsA, vocabularyIdsB]);
   const liveScene = sceneFromFrame(displayed);
   const useLiveFrame = generateLive || (shellMode === "compare" && !!displayed?.A.snapshot);
@@ -717,7 +758,7 @@ export function App() {
       camera:explorerViewCamera.current,flat:matrixPickedFlat,rankingCandidate,rankingLimit,distView,distVisualScale,mode:viewMode,selection,side:dataSide,
       term:traceTermIndex,diffOpen,diffCursor,diffHits,diffNext,diffStatus,diffScope,diffMetric,diffRelative,diffRow,diffCol,
       vocabularyOpen,vocabularySelected,vocabularyView,positionA,positionB,linkMode,encoding,scroll:document.querySelector(".gc-explorer-inspector-col")?.scrollTop??0,
-      outputView,outputDim,embeddingOpen,embeddingIdA,embeddingIdB,embeddingPosA,embeddingPosB,embeddingDim,embeddingMatrixMode};
+      inputOpen,inputView:inputPanel.view,outputView,outputDim,embeddingOpen,embeddingIdA,embeddingIdB,embeddingPosA,embeddingPosB,embeddingDim,embeddingMatrixMode};
   }
   type Visit = ReturnType<typeof snapshot>;
   const history = useRef<{past:Visit[],future:Visit[]}>({past:[],future:[]});
@@ -728,6 +769,7 @@ export function App() {
     h.future=[];
   }
   function restore(v:Visit){
+    setInputOpen(v.inputOpen);inputPanel.setView(v.inputView);
     setOutputView(v.outputView);setOutputDim(v.outputDim);setOutputFit(t=>t+1);
     setVocabularyOpen(v.vocabularyOpen);setVocabularySelected(v.vocabularySelected);
     setEmbeddingOpen(!!v.embeddingOpen);setEmbeddingIdA(v.embeddingIdA ?? null);setEmbeddingIdB(v.embeddingIdB ?? null);
@@ -750,8 +792,8 @@ export function App() {
     }
     setDiffScope(v.diffScope);setDiffMetric(v.diffMetric);setDiffRelative(v.diffRelative);
     setDiffRow(v.diffRow);setDiffCol(v.diffCol);
-    if(v.positionA!==positionA)pickToken("A",v.positionA);
-    if(v.positionB!==positionB)pickToken("B",v.positionB);
+    if(!v.inputOpen&&!inputActive&&v.positionA!==positionA)pickToken("A",v.positionA);
+    if(!v.inputOpen&&!inputActive&&v.positionB!==positionB)pickToken("B",v.positionB);
     if(v.camera)explorerViewCamera.restore=v.camera;
     setExplorerFitToken(t=>t+1);
     requestAnimationFrame(()=>document.querySelector(".gc-explorer-inspector-col")?.scrollTo(0,v.scroll));
@@ -774,6 +816,7 @@ export function App() {
   }
   function openOutput(view:OutputView,id=outputId,j=outputDim){
     if(!outputActive||outputView!==view)remember();
+    setInputOpen(false);
     // A fresh station owns its fit. Only a Visit may restore a previous I/O pose.
     explorerViewCamera.restore=null;
     explorerViewCamera.suspended=null;
@@ -800,7 +843,7 @@ export function App() {
       if(target==="logit"||target==="probability"){
         explainPickedValue(outputId,target==="logit"?outputDim??undefined:undefined,nodeById(model,target==="logit"?"output/logits":"output/softmax"));return;
       }
-      remember();setOutputView(null);
+      remember();setInputOpen(false);setOutputView(null);
       if(target==="vocabulary"){setVocabularySelected(outputId);setVocabularyOpen(true);setVocabularyFitToken(t=>t+1);return}
       setExplorerNodeId("output/"+target);setDistFitToken(t=>t+1);
     }
@@ -816,7 +859,7 @@ export function App() {
     setEmbeddingPosB(idB == null ? null : inspectPosB);
   }
   function openEmbeddingLookup(tokenId?: number | null, dim?: number | null) {
-    remember();setOutputView(null);
+    remember();setInputOpen(false);setOutputView(null);
     setVocabularyOpen(false);
     setEmbeddingOpen(true);
     setViewMode("explorer");
@@ -867,7 +910,8 @@ export function App() {
     setEmbeddingFitToken((t) => t + 1);
   }
   function onExplorerSelect(n:ModelNode|null){
-    if(vocabularyOpen || embeddingOpen || outputActive) remember();
+    if(inputActive || vocabularyOpen || embeddingOpen || outputActive) remember();
+    setInputOpen(false);
     setOutputView(null);
     setVocabularyOpen(false);
     setEmbeddingOpen(false);
@@ -885,6 +929,7 @@ export function App() {
     setVocabularyOpen(false);
     setEmbeddingOpen(false);
     if(save)remember();
+    setInputOpen(false);
     setOutputView(null);
     setPendingOperation(null);
     setExplorerLod(lod);setExplorerBlock(lod===2?block:null);setExplorerNodeId(id);
@@ -894,6 +939,7 @@ export function App() {
     setDiffOpen(false);
   }
   function onExplorerExpand(n:ModelNode){
+    if(n.id.startsWith("input/"))return openInput(n.id==="input/ids"?4:n.id==="input/tokenizer"?3:0);
     if(n.id==="output")return openOutput("overview");
     if(n.id==="output/final_rms")return openOutput("rms");
     if(n.id==="output/projection")return openOutput("matrix");
@@ -952,7 +998,7 @@ export function App() {
     setTraceTermIndex(inputIndex);
   }
   function up(){
-    if(outputActive){visit();return}
+    if(inputActive||outputActive){visit();return}
     if(!explorerDetail&&explorerLod===0)return;
     const owner=explorerDetail?.ownerId;
     const target=explorerDetail?.mode==="operation"?3:explorerDetail?explorerLod:explorerLod-1;
@@ -1454,9 +1500,11 @@ export function App() {
     setError(null);
     setProgress("Starting…");
     const runId = ++runIdRef.current;
+    const requestId=++reqId.current;
+    pendingInput.current={requestId,runId,A:promptA,B:promptB};
     workerRef.current.postMessage({
       type: "compare",
-      requestId: ++reqId.current,
+      requestId,
       runId,
       promptA,
       promptB,
@@ -1613,6 +1661,7 @@ export function App() {
       });
       return;
     }
+    setAcceptedInput(null);pendingInput.current=null;
     setResult(null);
     setError(null);
     setSelection(null);
@@ -1710,7 +1759,7 @@ export function App() {
 
       <div className={`gc-prompt-bar${shellMode === "generate" ? " gc-prompt-bar-gen" : ""}`}>
         <div className="gc-prompt gc-prompt-a">
-          <input
+          <textarea rows={1} wrap="off"
             id="prompt-a"
             className="gc-prompt-input"
             value={promptA}
@@ -1719,7 +1768,7 @@ export function App() {
           />
         </div>
         <div className="gc-prompt gc-prompt-b">
-          <input
+          <textarea rows={1} wrap="off"
             id="prompt-b"
             className="gc-prompt-input"
             value={promptB}
@@ -1775,7 +1824,7 @@ export function App() {
             Reset
           </button>
           {shellMode === "compare" && running ? (
-            <button type="button" onClick={() => workerRef.current?.postMessage({ type: "cancel", runId: runIdRef.current })}>
+            <button type="button" onClick={() => {pendingInput.current=null;setRunning(false);setProgress(null);workerRef.current?.postMessage({ type: "cancel", runId: runIdRef.current });}}>
               Cancel
             </button>
           ) : null}
@@ -1825,7 +1874,7 @@ export function App() {
             style={{ "--gc-tree-width": treeWidth == null ? undefined : `${treeWidth}px`, "--gc-inspector-width": inspectorWidth == null ? undefined : `${inspectorWidth}px` } as CSSProperties}
             data-testid="unified-shell">
             <aside className="gc-explorer-nav-col" aria-label="Explorer tree">
-              <div className="gc-vocab-entry"><span>Input</span><button type="button" onClick={()=>{remember();setOutputView(null);setEmbeddingOpen(false);setVocabularyOpen(true);setVocabularyView(v=>({...v,surface:v.surface??"3d"}));setVocabularyFitToken(t=>t+1);setViewMode("explorer");}}>Vocabulary</button><button type="button" data-testid="open-embedding" onClick={()=>openEmbeddingLookup()}>Embedding</button>
+              <div className="gc-vocab-entry"><span>Input</span><button type="button" data-testid="open-input" onClick={()=>openInput()}>Text 3D</button><button type="button" onClick={()=>{remember();setInputOpen(false);setOutputView(null);setEmbeddingOpen(false);setVocabularyOpen(true);setVocabularyView(v=>({...v,surface:v.surface??"3d"}));setVocabularyFitToken(t=>t+1);setViewMode("explorer");}}>Vocabulary</button><button type="button" data-testid="open-embedding" onClick={()=>openEmbeddingLookup()}>Embedding</button>
                 <button data-testid="open-output" onClick={()=>openOutput("overview")}>Output 3D</button></div>
               <ExplorerGraph
                 lod={explorerLod}
@@ -1869,6 +1918,7 @@ export function App() {
             </aside>
             {divider("tree")}
             <section className="scene-stage" aria-label="Explorer 3D">
+              {inputActive && <InputChrome panel={inputPanel} lag={displayed?.lag.label}/>}
               {outputPanel && <OutputChrome {...outputPanel}/>}
               {embedding3dActive ? (
                 <EmbeddingChrome
@@ -1924,7 +1974,7 @@ export function App() {
               />
               <VocabularyLabelOverlay visible={outputActive || vocabulary3dActive || dist3dActive || embedding3dActive} />
               <VocabularyPanel view={vocabularyView} onView={setVocabularyView} visible={vocabularyOpen && vocabularyView.surface === "table"} entries={vocabulary} idsA={vocabularyIdsA} idsB={vocabularyIdsB} selected={vocabularySelected} onSelect={setVocabularySelected} />
-              {shellMode === "generate" ? (
+              {shellMode === "generate" && !inputActive ? (
                 <InspectionDataSource
                   surface="scene"
                   shellMode={shellMode}
@@ -1933,7 +1983,7 @@ export function App() {
                   state={inspectionState}
                 />
               ) : null}
-              {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" && !vocabulary3dActive && !dist3dActive && !embedding3dActive && !outputActive ? (
+              {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" && !vocabulary3dActive && !dist3dActive && !embedding3dActive && !inputActive && !outputActive ? (
                 <VisualizationLegend
                   matrixScale={viewMode === "explorer" ? matrix?.scale : undefined}
                   encoding={encoding}
@@ -1977,6 +2027,7 @@ export function App() {
                   onFocusConsumed: () => setVocabularyFocusId(null),
                   onFocusToken: (id) => { setVocabularySelected(id); setVocabularyFocusId(id); },
                 } : undefined}
+                input={inputActive?inputPanel.scene:undefined}
                 output={outputPanel?{...outputPanel,rankingA,rankingB,entries:vocabulary,matrix:embedMatrix,fitToken:outputFit}:undefined}
                 distribution={dist3dActive && distStage && distField ? {
                   active: true,
@@ -2037,7 +2088,7 @@ export function App() {
                   },
                   onSelectDim: (j) => setEmbeddingDim(current => current === j ? null : j),
                 } : undefined}
-                explorer={viewMode === "explorer" && !vocabulary3dActive && !dist3dActive && !embedding3dActive && !outputActive ? {
+                explorer={viewMode === "explorer" && !vocabulary3dActive && !dist3dActive && !embedding3dActive && !inputActive && !outputActive ? {
                   lod: explorerLod,
                   expandedLayer: explorerBlock,
                   onLodChange: setExplorerLod,
@@ -2092,6 +2143,8 @@ export function App() {
             </section>
             {divider("inspector")}
             <aside className="gc-explorer-inspector-col" aria-label="Component inspector">
+              {inputActive && <InputInspector panel={inputPanel}/>}
+              {!inputActive && explorerNodeId?.startsWith("input/") && !embeddingOpen && !vocabularyOpen && <button onClick={()=>openInput(explorerNodeId==="input/ids"?4:explorerNodeId==="input/tokenizer"?3:0)}>Inspect text in 3D</button>}
               {outputPanel && <OutputInspector {...outputPanel}/>}
               {vocabularyOpen && vocabularySelected!=null && <button onClick={()=>openOutput("dot",vocabularySelected)}>Projection 3D · ID {vocabularySelected}</button>}
               {embedding3dActive && <button onClick={()=>openOutput("dot",(dataSide==="B"?embeddingIdB:embeddingIdA)??outputId,embeddingDim)}>Project this row</button>}
@@ -2139,7 +2192,7 @@ export function App() {
                   }}
                 />
               ) : null}
-              <div style={{display:vocabularyOpen || embeddingOpen || outputActive ?"none":undefined}}>
+              <div style={{display:inputActive || vocabularyOpen || embeddingOpen || outputActive ?"none":undefined}}>
               {shellMode === "generate" ? (
                 <InspectionDataSource
                   surface="inspector"
@@ -2537,7 +2590,7 @@ export function App() {
             </div>
           ) : null}
         </div>
-        <button type="button" className="ghost" onClick={resetCamera}>
+        <button type="button" className="ghost" onClick={inputActive?()=>inputPanel.fit():resetCamera}>
           Reset camera
         </button>
       </footer>

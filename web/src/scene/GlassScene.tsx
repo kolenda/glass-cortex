@@ -11,6 +11,7 @@ import {
   Color,
   DirectionalLight,
 } from "three";
+import { InputScene, type InputSceneProps } from "../io/InputScene";
 import { OutputScene, type OutputProps } from "../io/OutputScene";
 import { CameraExportBridge } from "./CameraExport";
 import type { RunResult } from "../worker/types";
@@ -177,6 +178,7 @@ type Props = {
   vocabulary?: VocabularySceneBinding;
   distribution?: DistributionSceneBinding;
   output?: OutputProps;
+  input?: InputSceneProps;
   embedding?: EmbeddingSceneBinding;
 };
 
@@ -239,7 +241,7 @@ function SceneContent(props: Props) {
   const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
   const embed3d = !!(!vocab3d && props.embedding?.active);
   const dist3d = !!(!vocab3d && !embed3d && props.distribution?.active);
-  const isolated3d = !!props.output || vocab3d || embed3d || dist3d;
+  const isolated3d = !!props.input || !!props.output || vocab3d || embed3d || dist3d;
   // The R3F root may commit later than the DOM. Retire the old run before
   // its next draw, even while the replacement scene is still being built.
   const dataGroup = useRef<import("three").Group>(null);
@@ -326,6 +328,7 @@ function SceneContent(props: Props) {
       <Environment disableFog={isolated3d} />
       {!ortho && !isolated3d && <GlassFloor />}
       <group ref={dataGroup}>
+      {props.input && <InputScene {...props.input} />}
       {props.output && <OutputScene {...props.output} />}
       {vocab3d && props.vocabulary ? (
         <VocabularyGrid3D
@@ -613,7 +616,7 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
       camera={ortho ? { manual: true } : { position: [0, 1.5, 14], fov: 19 }}
       dpr={dpr}
       onPointerMissed={() => {
-        if (!props.output && !props.explorer && !vocab3d && !dist3d && !embed3d) props.onSelect(null);
+        if (!props.input && !props.output && !props.explorer && !vocab3d && !dist3d && !embed3d) props.onSelect(null);
       }}
       gl={{
         antialias: true,
@@ -629,7 +632,7 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
     >
       <CameraFraming
         resetToken={props.cameraResetToken}
-        disabled={!!props.output || (!ortho && !!props.explorer) || vocab3d || dist3d || embed3d}
+        disabled={!!props.input || !!props.output || (!ortho && !!props.explorer) || vocab3d || dist3d || embed3d}
       />
       <CameraExportBridge />
       <ToneMappingSync />
