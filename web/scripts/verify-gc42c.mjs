@@ -305,20 +305,30 @@ try {
   if (limited.sides.A?.termination) pass(`A termination ${JSON.stringify(limited.sides.A.termination)}`);
   else fail("A missing termination after maxNewTokens");
 
-  // EOS one side if it happens within a short greedy run; otherwise record limitation later
+  // Replay a real greedy continuation up to the last sentence. The model
+  // still decides every remaining token, including the separator.
+  const eosPrefix = CAT + ' The cat was very happy and wanted to play with it. The cat was very happy. The cat was very happy and wanted to play with the cat.\n' +
+    'The cat said, "I want to play with your cat." The cat said, "I want to play with you." The cat said, "Yes, I can help you."\n' +
+    'The cat and the cat played together. They played together and had fun. The cat was happy to have a new friend. They played together every day.';
+  await page.fill("#prompt-b",eosPrefix);
+  const oldRun = limited.runId;
   await page.click(".gt-sampler-trigger");
   await page.locator(".gt-sampler-fields label", { hasText: "Temperature" }).locator("input").fill("0");
   await page.locator(".gt-sampler-fields label", { hasText: "Max new tokens" }).locator("input").fill("400");
   await page.click(".gt-sampler-trigger");
   await page.click('[data-testid="generate-run"]');
   await page.selectOption('[aria-label="Tokens per second"]', "20");
+  await waitSnap(previous=>{
+    const t=window.__gcTimeline.getSnapshot();
+    return t.runId!=null&&t.runId!==previous&&t.sides?.B&&t.phase!=="cancelling";
+  },oldRun);
   const eosDeadline = Date.now() + 180_000;
   let eosSeen = false;
   while (Date.now() < eosDeadline) {
     const s = await snap();
     const aEnd = s?.sides?.A?.termination?.reason;
     const bEnd = s?.sides?.B?.termination?.reason;
-    if ((aEnd === "eos" && (!bEnd || s.sides.B.status === "live" || bEnd)) || (bEnd === "eos" && (!aEnd || s.sides.A.status === "live" || aEnd))) {
+    if (aEnd === "eos" || bEnd === "eos") {
       eosSeen = true;
       if ((aEnd === "eos" && s.sides.B && !s.sides.B.termination) || (bEnd === "eos" && s.sides.A && !s.sides.A.termination)) {
         pass("EOS on one side while the other continued");
@@ -330,7 +340,9 @@ try {
     if (s?.phase === "finished") break;
     await page.waitForTimeout(250);
   }
+  {const t=await snap(); console.log("EOS probe", t.runId,t.phase,t.K,t.playback,t.sides.A?.termination,t.sides.B?.termination,t.activeConfig?.temperature)}
   if (!eosSeen) fail("no EOS within 400 greedy tokens");
+  else assert.equal((await snap()).sides.B.termination?.reason,"eos");
 
   // Cancel in flight via mode switch
   await page.click('[aria-label="Pause"]').catch(() => {});

@@ -184,6 +184,7 @@ async function runFlow(page, shotDir, label) {
   if (unifiedAfter.sel?.layer !== 2 || unifiedAfter.sel?.dim !== 28 || unifiedAfter.mode !== "explorer") {
     throw new Error(`${label}: selection lost ${JSON.stringify(unifiedAfter.sel)}`);
   }
+  await verifyResidualTabs(page);
   await page.locator(".gc-explorer-tree button", { hasText: "Projection" }).first().click();
   if (!(await page.locator("select[aria-label='Pick dimension']").isVisible())) {
     await page.getByRole("button", { name: "More" }).click();
@@ -537,14 +538,21 @@ async function runFlow(page, shotDir, label) {
   await page.screenshot({ path: join(gc33, "diff-probs.png"), fullPage: false });
 
   await page.click("text=Fibers");
+  const run = await page.evaluate(()=>window.__gcLast.runId);
   await page.click("button.primary");
-  await page.waitForFunction(() => window.__gcLast?.ok, undefined, { timeout: 180_000 });
+  await page.waitForFunction(previous => window.__gcLast?.ok && window.__gcLast.runId!==previous &&
+    window.__gcInspection.getSnapshot().displayed?.A.source?.runId===window.__gcLast.runId, run, { timeout: 180_000 });
+  await waitStableFrames(page,2);
+  if(await page.evaluate(()=>window.__gcSelection!=null || window.__gcLast.sensitivityReady))
+    throw Error("new source retained a stale selection or computed FD without request");
+  await page.getByTestId("compute-sensitivity").click();
   await page.waitForFunction(() => window.__gcLast?.sensitivityReady === true, undefined, { timeout: 300_000 });
   if (!(await page.locator("select[aria-label='Pick dimension']").isVisible())) {
     await page.getByRole("button", { name: "More" }).click();
   }
   await page.locator("select[aria-label='Pick dimension']").selectOption({ label: "L2 dim 28" });
   await page.waitForFunction(() => window.__gcSelection?.layer === 2 && window.__gcSelection?.dim === 28);
+  await page.getByRole("button",{name:"Explorer",exact:true}).click();
   await page.getByTestId("explorer-lod-1").click();
   await waitStableFrames(page, 3);
   const synced = await page.evaluate(() => ({
@@ -554,6 +562,10 @@ async function runFlow(page, shotDir, label) {
   if (synced.sel?.layer !== 2 || synced.sel?.dim !== 28 || synced.crumbs.includes("Projection")) {
     throw new Error(`${label}: selection out of sync ${JSON.stringify(synced)}`);
   }
+  await verifyResidualTabs(page);
+  await page.click("text=Fibers");
+  await page.locator("select[aria-label='Pick dimension']").selectOption("28");
+  await waitStableFrames(page,3);
   await page.screenshot({ path: join(shotDir, "fibers-after-explorer.png") });
   const fibersPx = await page.evaluate(() => {
     const c = document.querySelector(".scene-stage canvas");
@@ -605,6 +617,36 @@ async function runFlow(page, shotDir, label) {
   }
 }
 
+async function verifyResidualTabs(page){
+  const pick=page.locator("select[aria-label='Pick dimension']");
+  if(!await pick.isVisible())await page.getByRole("button",{name:"More"}).click();
+  const tab=async name=>{await page.getByRole("button",{name,exact:true}).click();await waitStableFrames(page,3)};
+  for(const dim of [37,5]){
+    await tab("Explorer");
+    await pick.selectOption(String(dim));await waitStableFrames(page,3);
+    const check=async fibers=>{
+      const text=await page.getByTestId(fibers?"fibers-activation":"component-selection").innerText();
+      const f=await page.evaluate(()=>{
+        const rings=[],selected=[];
+        window.uxScene.traverse(o=>{
+          if(o.geometry?.type==="RingGeometry"&&o.visible)rings.push(o.getWorldPosition(o.position.clone()).toArray());
+          if(o.userData.navPoints&&o.renderOrder!==-1)for(const p of o.userData.navPoints)if(p.role==="selected")selected.push(p.position);
+        });
+        return {rings,selected,sel:window.__gcSelection};
+      });
+      if(f.sel?.layer!==2||f.sel.dim!==dim||f.rings.length!==1||!f.selected.length||
+        !f.selected.every(p=>p.every((v,i)=>Math.abs(v-f.rings[0][i])<1e-5))||
+        (!fibers&&!text.includes("Dim "+dim))||!text.match(/A=[+−-]?[0-9.]/))
+        throw Error(JSON.stringify({dim,f,text}));
+      return text.split("A=")[1].split(" ")[0];
+    };
+    const x=await check(false);await tab("Fibers");
+    if(await check(true)!==x)throw Error("Fibers activation mismatch");
+    await tab("Attention");await tab("Explorer");
+    if(await check(false)!==x)throw Error("Attention restore mismatch");
+    console.log("PASS UX L2",dim,x);
+  }
+}
 async function main() {
   const browser = await chromium.launch({
     args: ["--enable-webgl", "--use-gl=angle", "--ignore-gpu-blocklist"],
@@ -618,6 +660,10 @@ async function main() {
       deviceScaleFactor: 1,
     });
     const page = await context.newPage();
+    await page.route("**/GlassScene.tsx*",async route=>{
+      const response=await route.fetch();
+      await route.fulfill({response,body:(await response.text()).replace("const { gl, size } = useThree();","const { gl, size, scene } = useThree();window.uxScene=scene;")});
+    });
     const url = new URL(base);
     url.searchParams.set("gcProbe", "1");
     await page.goto(url.toString(), { waitUntil: "domcontentloaded", timeout: 120_000 });

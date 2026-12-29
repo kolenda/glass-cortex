@@ -1,7 +1,8 @@
+import {ioBounds} from "../scene/ioFraming";
 import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { PerspectiveCamera, Vector3 } from "three";
-import { explorerViewCamera } from "../scene/explorerZoom";
+import { captureView, restoreView, explorerViewCamera } from "../scene/explorerZoom";
 import { frameOrientedPerspective, vocabOverlayInsets, vocabUserOrbit } from "./vocabularyCamera";
 import {
   EMBED_FOV_DEG,
@@ -39,14 +40,12 @@ export function EmbeddingNavigation({ enabled, fitToken, resetToken, focusStatio
   const lastMode = useRef(matrixMode);
   const lastSize = useRef(`${size.width}x${size.height}`);
 
+  useEffect(()=>{if(enabled)ioBounds(cam,embeddingFitCorners(matrixMode),()=>measureInsets(gl))},[cam,gl,enabled,matrixMode]);
   function applyPose(look: Vector3) {
     if (!ctl) return;
     ctl.target.copy(look);
     ctl.update?.();
-    explorerViewCamera.current = {
-      position: cam.position.toArray() as [number, number, number],
-      target: ctl.target.toArray() as [number, number, number],
-    };
+    explorerViewCamera.current=captureView(cam,ctl,"EmbeddingNavigation");
     (window as Window & { __gcEmbedCamera?: { position: number[]; target: number[] } }).__gcEmbedCamera = {
       position: cam.position.toArray(),
       target: ctl.target.toArray(),
@@ -86,9 +85,7 @@ export function EmbeddingNavigation({ enabled, fitToken, resetToken, focusStatio
       explorerViewCamera.suspended = explorerViewCamera.current;
     }
     return () => {
-      if (!explorerViewCamera.restore && explorerViewCamera.suspended) {
-        explorerViewCamera.restore = explorerViewCamera.suspended;
-      }
+
       explorerViewCamera.suspended = null;
       vocabUserOrbit.active = false;
     };
@@ -99,11 +96,8 @@ export function EmbeddingNavigation({ enabled, fitToken, resetToken, focusStatio
     const restore = explorerViewCamera.restore;
     if (restore && ctl) {
       explorerViewCamera.restore = null;
-      cam.position.fromArray(restore.position);
-      ctl.target.fromArray(restore.target);
-      cam.updateProjectionMatrix();
-      cam.updateMatrixWorld();
-      ctl.update?.();
+      restoreView(cam,ctl,restore);
+      vocabUserOrbit.active=true;lastMode.current=matrixMode;
       lastFit.current = fitToken;
       lastReset.current = resetToken;
       return;
@@ -114,12 +108,12 @@ export function EmbeddingNavigation({ enabled, fitToken, resetToken, focusStatio
       lastReset.current = resetToken;
       lastMode.current = matrixMode;
       fitAll();
-      requestAnimationFrame(() => fitAll());
+
     } else if (lastMode.current !== matrixMode) {
       lastMode.current = matrixMode;
       if (!vocabUserOrbit.active) {
         fitAll();
-        requestAnimationFrame(() => fitAll());
+
       }
     }
   }, [enabled, fitToken, resetToken, matrixMode, cam, ctl]);
@@ -136,33 +130,11 @@ export function EmbeddingNavigation({ enabled, fitToken, resetToken, focusStatio
     if (!enabled || !focusStation || focusStation === lastFocus.current) return;
     lastFocus.current = focusStation;
     focus(focusStation);
-    requestAnimationFrame(() => focus(focusStation));
+
     onFocusDone?.();
   }, [enabled, focusStation, onFocusDone]);
 
-  useEffect(() => {
-    if (!enabled || !ctl) return;
-    const el = gl.domElement;
-    const anchor = new Vector3();
-    const onWheel = (ev: WheelEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      if (!ctl) return;
-      const dy = ev.deltaY;
-      if (!dy) return;
-      const k = Math.pow(0.92, dy / 120);
-      anchor.copy(ctl.target);
-      cam.position.sub(anchor).multiplyScalar(k).add(anchor);
-      cam.updateMatrixWorld();
-      vocabUserOrbit.active = true;
-      explorerViewCamera.current = {
-        position: cam.position.toArray() as [number, number, number],
-        target: ctl.target.toArray() as [number, number, number],
-      };
-    };
-    el.addEventListener("wheel", onWheel, { capture: true, passive: false });
-    return () => el.removeEventListener("wheel", onWheel, true);
-  }, [enabled, cam, ctl, gl]);
+
 
   useEffect(() => {
     if (!enabled) return;
@@ -194,10 +166,7 @@ export function EmbeddingNavigation({ enabled, fitToken, resetToken, focusStatio
 
   useFrame(() => {
     if (!enabled || !ctl) return;
-    explorerViewCamera.current = {
-      position: cam.position.toArray() as [number, number, number],
-      target: ctl.target.toArray() as [number, number, number],
-    };
+    explorerViewCamera.current=captureView(cam,ctl,"EmbeddingNavigation");
   });
 
   return null;

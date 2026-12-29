@@ -55,6 +55,7 @@ export type InspectionCoordinator = {
   noteManualTime(): void;
   retry(): void;
   getStats(): CoordinatorStats;
+  hasSnapshot(source:SourceRef):boolean;
   publishedFrames(): InspectionFrame[];
   dispose(): void;
 };
@@ -1160,6 +1161,7 @@ export function createInspectionCoordinator(options: {
       enqueue({ ...requested, inspectVersion: ++inspectVersion }, true);
     },
     getStats: () => ({ ...stats }),
+    hasSnapshot: source=>!!reads.get(readKey(source))?.snapshot,
     publishedFrames: () => frames.slice(),
     dispose() {
       if (disposed) return;

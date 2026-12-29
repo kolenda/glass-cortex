@@ -3,7 +3,7 @@ import { chromium } from "playwright";
 import { mkdirSync,writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { launchOptions } from "./gc43-contract.mjs";
-const dir=fileURLToPath(new URL("../../.gc/IO/GC.IO.1/",import.meta.url));
+const dir=process.env.GC_CAPTURE_DIR?process.env.GC_CAPTURE_DIR+"/GC.IO.1/":fileURLToPath(new URL("../../.gc/IO/GC.IO.1/",import.meta.url));
 mkdirSync(dir,{recursive:true});
 const browser=await chromium.launch(launchOptions);
 const page=await browser.newPage({viewport:{width:1366,height:768},deviceScaleFactor:1});

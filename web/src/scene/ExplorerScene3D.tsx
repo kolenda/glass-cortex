@@ -1,8 +1,10 @@
+import {IoPreview,type PreviewData} from "./IoPreview";
+import {ioRoute} from "./ioNavigation";
 import { globalStages } from "./navigationModel";
 import { hasLinearMatrixOperands } from "./matrixLinks";
 import { Billboard, Text } from "@react-three/drei";
 import { useFrame, useThree } from "@react-three/fiber";
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { InstancedMesh, Matrix4, MeshBasicMaterial, SphereGeometry, Color } from "three";
 
 import { Quaternion, Vector3 } from "three";
@@ -82,6 +84,7 @@ const STAGE_SHORT: Record<number, string> = {
 };
 
 type Props = {
+  preview?:PreviewData;
   lod: ExplorerLod;
   expandedLayer: number | null;
   selectedNodeId: string | null;
@@ -268,9 +271,29 @@ function Tube({
   );
 }
 
-function SolidLabel({ text, y, size }: { text: string; y: number; size: number }) {
+const placed=new WeakMap<object,{frame:number;rects:number[][]}>();
+function SolidLabel({ text, y, size,selected }: { text: string; y: number; size: number;selected:boolean }) {
+  const ref=useRef<import("three").Group>(null);
+  const p=useMemo(()=>new Vector3(),[]);
+  useFrame(({camera,size:screen,gl})=>{
+    const g=ref.current;if(!g)return;
+    const frame=gl.info.render.frame;
+    let pool=placed.get(gl);
+    if(!pool||pool.frame!==frame){pool={frame,rects:[]};placed.set(gl,pool)}
+    g.getWorldPosition(p);
+    const unit=2*p.distanceTo(camera.position)/(screen.height*camera.projectionMatrix.elements[5]);
+    const font=selected?14:12;
+    g.scale.setScalar(font*unit/size);
+    p.project(camera);
+    const x=(1+p.x)*screen.width/2, bottom=(1-p.y)*screen.height/2;
+    const w=font*text.length*.34+5;
+    const rect=[x-w,bottom-font-6,x+w,bottom+4];
+    g.visible=p.z<1&&p.z>-1&&(selected||y/unit>9)&&rect[0]>6&&rect[2]<screen.width-6&&rect[1]>5&&rect[3]<screen.height-5&&
+      pool.rects.length<24&&!pool.rects.some(([a,b,c,d])=>a<rect[2]&&c>rect[0]&&b<rect[3]&&d>rect[1]);
+    if(g.visible)pool.rects.push(rect);
+  },selected?-0.5:0);
   return (
-    <Billboard position={[0, y, 0]}>
+    <Billboard ref={ref} position={[0, y, 0]}>
       <Text
         fontSize={size}
         color="#f8fafc"
@@ -307,6 +330,10 @@ function Lod0RouteMarkers({
   const ref = useRef<InstancedMesh>(null);
   const geo = useMemo(() => new SphereGeometry(1, 8, 8), []);
   const mat = useMemo(() => new MeshBasicMaterial({ toneMapped: false, fog: false }), []);
+  useEffect(() => () => {
+    geo.dispose();
+    mat.dispose();
+  }, [geo, mat]);
   const M = scaleM("residualRms").M;
   const laidOut = useRef(false);
   useFrame(() => {
@@ -444,7 +471,7 @@ function ExplorerProbe({
   return null;
 }
 
-export function ExplorerScene3D({
+export function ExplorerScene3D({preview,
   lod,
   expandedLayer,
   selectedNodeId,
@@ -650,7 +677,7 @@ export function ExplorerScene3D({
                 }
               }
             }
-            const radius = lod === 0 ? 0.046 : route.role === "branch" ? 0.016 : 0.024;
+            const radius = lod === 0 ? 0.013 : route.role === "branch" ? 0.016 : 0.024;
             const muted = !!detail && detail.mode !== "none";
             if (route.points.length < 2) return null;
             return route.points.slice(1).map((point, i) => (
@@ -670,6 +697,7 @@ export function ExplorerScene3D({
         const node = idToNode.get(pick.id);
         const stage = node?.stage;
         const sel = selectedNodeId === pick.id;
+        const io=!!ioRoute(pick.id)&&!detail;
         const weightStage = stage != null && [2, 3, 4, 10, 13, 14, 16].includes(stage);
         const encodingDim = (encoding === "weights" && !weightStage) || (encoding === "activations" && weightStage);
         const name =
@@ -710,7 +738,7 @@ export function ExplorerScene3D({
         return (
           <group key={pick.id} position={pick.world} userData={{navPart:pick.id, liveValue}}>
             <mesh
-              scale={sel ? 1.12 : 1}
+              scale={sel && !io ? 1.12 : 1}
               frustumCulled={false}
               renderOrder={1}
               castShadow={false}
@@ -719,15 +747,17 @@ export function ExplorerScene3D({
             >
               <boxGeometry args={[half[0] * 2, half[1] * 2, half[2] * 2]} />
               <meshBasicMaterial
-                color={nodeColor}
+                color={io?(sel?"#a8eeff":"#69bddd"):nodeColor}
                 toneMapped={false}
                 fog={false}
-                transparent={!!detail && detail.mode !== "none"}
-                opacity={detail && detail.mode !== "none" ? 0.07 : encodingDim ? 0.18 : 1}
-                depthWrite={!detail || detail.mode === "none"}
+                transparent={io || (!!detail && detail.mode !== "none")}
+                opacity={io?(sel?.125:.075):detail && detail.mode !== "none" ? 0.07 : encodingDim ? 0.18 : 1}
+                depthWrite={!io && (!detail || detail.mode === "none")}
               />
             </mesh>
-            <SolidLabel text={name} y={half[1] + 0.03} size={labelSize} />
+            {io&&preview&&<IoPreview id={pick.id} data={preview} half={half}
+              focus={!sel&&ioRoute(selectedNodeId)?layout.picks.find(p=>p.id===selectedNodeId)?.world:undefined}/>}
+            <SolidLabel selected={sel} text={name} y={half[1] + 0.03} size={labelSize} />
           </group>
         );
       })}

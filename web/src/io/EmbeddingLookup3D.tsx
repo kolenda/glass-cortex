@@ -263,6 +263,7 @@ export function ComponentPanel({
         renderOrder={5}
         onClick={(ev: ThreeEvent<MouseEvent>) => {
           ev.stopPropagation();
+          if (ev.delta >= 5 || ev.button !== 0) return;
           if (ev.instanceId == null) return;
           onSelect(ev.instanceId);
         }}
@@ -329,6 +330,7 @@ function PromptRow({
       renderOrder={5}
       onClick={(ev: ThreeEvent<MouseEvent>) => {
         ev.stopPropagation();
+        if (ev.delta >= 5 || ev.button !== 0) return;
         const i = ev.instanceId;
         if (i == null || !visible[i]) return;
         onSelect(visible[i].position);
@@ -448,6 +450,7 @@ export function EmbeddingLookup3D(props: EmbeddingLookup3DProps) {
   };
   const pickMatrix = (ev: ThreeEvent<MouseEvent>) => {
     ev.stopPropagation();
+    if (ev.delta >= 5 || ev.button !== 0) return;
     const cell = cellFromEvent(ev);
     if (!cell) return;
     onSelectCell(cell.row, cell.col);

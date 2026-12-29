@@ -16,7 +16,7 @@ const browser = await chromium.launch({
     "--force-high-performance-gpu",
   ],
 });
-const context = await browser.newContext();
+const context = await browser.newContext({viewport:{width:1366,height:768},deviceScaleFactor:1});
 await context.route(/inference\.worker\.ts/, async (route) => {
   const response = await route.fetch();
   let body = await response.text();

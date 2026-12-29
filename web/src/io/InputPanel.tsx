@@ -27,9 +27,28 @@ export function useInputPanel(a:InputSource|null,b:InputSource|null,side:DataSid
   const geometry=useMemo(()=>layout(lanes,view.detail,vocab),[view,side,vocab,a?.key,b?.key,a?.p,b?.p,
     a?.ids.join(),b?.ids.join(),a?.text,b?.text]);
   const fit=(focus:Point|null=null)=>setCommand(c=>({serial:c.serial+1,focus}));
-  function open(station:number,sourceA:InputSource|null,sourceB:InputSource|null){
-    const seed=(s:InputSource|null)=>s&&station>=3?{key:s.key,index:s.p,station}:null;
-    setView({...initial,A:seed(sourceA),B:seed(sourceB),active:side==="B"?"B":"A"});fit();
+  function open(station:number,sourceA:InputSource|null,sourceB:InputSource|null,local=false){
+    const seed=(s:InputSource|null)=>{
+      if(!s)return null;
+      if(station>=3)return {key:s.key,index:s.p,station};
+      const l=s.side==="A"?A:B;
+      if(!local||!l||l.src.key!==s.key)return null;
+      const index=related({...l,pick:{key:s.key,index:s.p,station:4}},0)[0];
+      return index==null?null:{key:s.key,index,station};
+    };
+    const next:View={...initial,A:seed(sourceA),B:seed(sourceB),active:side==="B"?"B":"A",offset:{A:0,B:0}};
+    const prepared=lanes.map(l=>({...l,pick:next[l.src.side],offset:0}));
+    if(local){
+      for(const lane of prepared){
+        if(!lane.pick)continue;
+        const [start,end]=rows(lane,station,lane.pick.index);
+        lane.offset=next.offset[lane.src.side]=Math.max(0,Math.min(lane.size-limit,Math.floor((start+end-limit)/2)));
+        if(lane.size>limit+3)next.detail=true;
+      }
+    }
+    setView(next);
+    // Show the entire path on entry. Explicit Focus still frames the picked cell.
+    fit();
   }
   function select(l:Lane,station:number,index:number,expand=false,toggle=true){
     if(index<0){station=3;index=1}
@@ -60,6 +79,7 @@ export function useInputPanel(a:InputSource|null,b:InputSource|null,side:DataSid
     fit();
   }
   function page(l:Lane,offset:number){
+    if(!view.detail)remember();
     const s=l.src.side;
     setView(v=>({...v,active:s,detail:true,offset:{...v.offset,[s]:Math.min(Math.max(0,l.size-limit),Math.max(0,offset))}}));
   }

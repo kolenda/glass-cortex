@@ -1,6 +1,6 @@
 import { Billboard, Text } from "@react-three/drei";
 import { useFrame } from "@react-three/fiber";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { BoxGeometry, Color, DoubleSide, ShaderMaterial } from "three";
 import { glassPanelFragment, glassPanelVertex } from "./shaders/glassPanel";
 import {
@@ -59,6 +59,10 @@ export function GlassPanels({
 }) {
   const boxGeo = useMemo(() => new BoxGeometry(REF_W, REF_H, REF_T), []);
   const materials = useMemo(() => Array.from({ length: LAYER_COUNT }, () => makeGlassMat()), []);
+  useEffect(() => () => {
+    boxGeo.dispose();
+    materials.forEach(material => material.dispose());
+  }, [boxGeo, materials]);
 
   useFrame(() => {
     const g = getRenderSettings().glass;

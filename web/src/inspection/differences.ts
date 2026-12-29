@@ -126,7 +126,8 @@ function keep(hit: DiffHit, filters: Filters): boolean {
   if (filters.row != null && hit.target.outputIndex !== filters.row && hit.address.indexOf(`j=${filters.row}`) < 0) {
     if (hit.target.outputIndex !== filters.row) return false;
   }
-  if (filters.col != null && hit.target.termIndex !== filters.col) return false;
+  const input = hit.metric === "signFlip" || hit.metric === "activation" ? hit.target.outputIndex : hit.target.termIndex;
+  if (filters.col != null && input !== filters.col) return false;
   return true;
 }
 

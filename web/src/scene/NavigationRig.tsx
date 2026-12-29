@@ -1,3 +1,4 @@
+import { ioRoute } from "./ioNavigation";
 import { useEffect, useMemo, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { Box3, Vector3, Plane, Raycaster, Vector2, type PerspectiveCamera } from "three";
@@ -16,10 +17,11 @@ import { recordNavDecision } from "../navigation/navDecision";
 import { recordWheelInput } from "../navigation/navInputRecord";
 import { CameraMotion, footprint, type Orbit } from "./CameraMotion";
 import { canEnter, navigation, parentId, tensorPath } from "./navigationModel";
-import { explorerViewCamera } from "./explorerZoom";
+import { captureView, explorerViewCamera } from "./explorerZoom";
 import { renderSettingsStore } from "../render/renderSettingsStore";
 
 export type SemanticCommand =
+  | {type:"io";id:string}
   | {type:"select";id:string}
   | {type:"enter";level:1|2;layer:number|null;id:string}
   | {type:"matrix";ownerId:string}
@@ -79,7 +81,7 @@ export function NavigationRig(props:Props){
     tip.className="nav-tooltip";tip.hidden=true;
     const host=el.closest(".scene-stage")??el.parentElement!;
     host.appendChild(tip);
-    const capture=()=>{explorerViewCamera.current={position:cam.position.toArray(),target:ctl.target.toArray()};};
+    const capture=()=>{explorerViewCamera.current=captureView(cam,ctl,motion.key,motion.fitQ);};
     const track=(x:number,y:number)=>{
       st.ptr=[x,y];
       const raw=pickNavPrimary(cam,scene,el,x,y);
@@ -97,7 +99,7 @@ export function NavigationRig(props:Props){
     function request(cmd:SemanticCommand,expected:number,dy:number,id:string){
       if(st.pending){decision("pending","previous command awaiting render",dy);return;}
       capture();
-      if(dy<0&&beforeZoom&&cmd.type!=="reverse")explorerViewCamera.current=beforeZoom;
+      if(dy!==0&&beforeZoom&&cmd.type!=="reverse")explorerViewCamera.current=beforeZoom;
       st.pending={level:live.current.level,expected,id,dy,time:performance.now(),type:cmd.type,gesture:diag.getActiveGestureId(),
         q:st.q,contextQ:st.contextQ,fitQ:motion.fitQ,approach:st.approach};
       st.approach=0;
@@ -108,7 +110,8 @@ export function NavigationRig(props:Props){
       const {id,layer,stage,ownerId}=hit.info;
       const l=live.current.level;
       if(!canEnter(l,id,stage,live.current.loaded))return false;
-      if(l===0)request({type:"enter",level:1,layer:layer??null,id},1,dy,id);
+      if(l<2 && ioRoute(id))request({type:"io",id},1,dy,id);
+      else if(l===0)request({type:"enter",level:1,layer:layer??null,id},1,dy,id);
       else if(l===1&&layer!=null)request({type:"enter",level:2,layer,id:"block/"+layer},2,dy,id);
       else if(l<=2&&stage!=null)request({type:"matrix",ownerId:id},3,dy,id);
       else if(l===3&&ownerId){
@@ -119,13 +122,16 @@ export function NavigationRig(props:Props){
       return true;
     }
     let beforeZoom:typeof explorerViewCamera.current=null;
-    let candidate="";
+    let candidate="",lastWheel=0;
     const onWheel=(ev:WheelEvent)=>{
       ev.preventDefault();ev.stopPropagation();recordWheelInput(ev,el);
       tip.hidden=true;
       const dy=wheelDyPx(ev.deltaY,ev.deltaMode,el.clientHeight);
       if(!dy){decision("ignored","no vertical delta",dy);return;}
       const l=live.current.level,sign=dy<0?1:-1;
+      const now=performance.now();
+      if(dy<0&&now-lastWheel>180)st.approach=0;
+      lastWheel=now;
       if(st.sign!==sign)st.approach=0;
       if(!st.approach){capture();beforeZoom=explorerViewCamera.current;}
       st.sign=sign;
@@ -180,7 +186,16 @@ export function NavigationRig(props:Props){
       decision(moved?"dolly":"limit",moved?navigation.mode+" / geometric zoom":"safe distance limit",dy,moved);
     };
     let down:PointerEvent|null=null,drag=false;
+    // A native dblclick rounds coordinates and can arrive after selection has
+    // reflowed the canvas. Keep the first press of this native click sequence.
+    let pressed:Hit=null, firstNode:Hit=null, firstKey="";
+    const onClick=(e:MouseEvent)=>{
+      if(e.detail!==1)return;
+      firstNode=!drag && pressed?.info.kind==="node"?pressed:null;
+      firstKey=live.current.key;
+    };
     const onDown=(e:PointerEvent)=>{
+      pressed=e.button===0?pickNavPrimary(cam,scene,el,e.clientX,e.clientY):null;
       tip.hidden=true;down=e;drag=false;
       if(e.button===3||e.button===4){e.preventDefault();live.current.onSemantic({type:e.button===3?"back":"forward"});return;}
       if(motion.active)motion.interrupt();
@@ -190,6 +205,7 @@ export function NavigationRig(props:Props){
       if(!box.isEmpty())motion.begin(scene,live.current.layout,live.current.level,live.current.key,box);
     }
     const onKey=(e:KeyboardEvent)=>{
+      if(e.key==="Enter" && live.current.level<2 && ioRoute(live.current.selected) && !(e.target as HTMLElement)?.closest("input,textarea,button,select")){live.current.onSemantic({type:"io",id:live.current.selected!});return;}
       if(e.key.toLowerCase()!=="f"||e.ctrlKey||e.altKey||(e.target as HTMLElement)?.closest("input,textarea,select"))return;
       const id=live.current.level===4?"operation":live.current.level===3?"tensor":live.current.selected?.replace(/^block\/(\d+)$/,live.current.level===1?"panel/$1":"block/$1");
       const o=id&&motion.parts.get(id)?.obj;
@@ -222,7 +238,8 @@ export function NavigationRig(props:Props){
     // Use the OS double-click gesture. Frame time must never decide whether two clicks count.
     const onDouble=(e:MouseEvent)=>{
       if(drag||e.button!==0)return;
-      const hit=track(e.clientX,e.clientY);
+      const hit=track(e.clientX,e.clientY) ?? (firstKey===live.current.key ? firstNode : null);
+      firstNode=null;
       tip.hidden=true;
       if(!hit){
         const {level:l,expandedLayer}=live.current;
@@ -231,6 +248,7 @@ export function NavigationRig(props:Props){
     };
     const leave=()=>{tip.hidden=true;st.id="";st.over=false;};
     const cancel=()=>{down=null;leave();};
+    el.addEventListener("click",onClick);
     el.addEventListener("dblclick",onDouble);
     el.addEventListener("wheel",onWheel,{capture:true,passive:false});
     el.addEventListener("pointerdown",onDown,true);el.addEventListener("pointermove",onMove);
@@ -238,6 +256,7 @@ export function NavigationRig(props:Props){
     el.addEventListener("pointercancel",cancel);window.addEventListener("keydown",onKey);
     return ()=>{
       motion.clearDepartures();unregisterNavPickBridge();tip.remove();
+      el.removeEventListener("click",onClick);
       el.removeEventListener("dblclick",onDouble);
       el.removeEventListener("wheel",onWheel,true);
       el.removeEventListener("pointerdown",onDown,true);el.removeEventListener("pointermove",onMove);
@@ -251,7 +270,19 @@ export function NavigationRig(props:Props){
     const now=performance.now();
     const p=st.pending;
     if(motion.key!==key){
-      motion.begin(scene,layout,level,key,undefined,lastReset.current!==props.resetToken);
+      const bounds=new Box3();
+      if(level===1&&props.selected==="input"){
+        for(const p of layout.picks)if(p.id.startsWith("input/"))bounds.expandByPoint(new Vector3(...p.world));
+        bounds.expandByScalar(.35);
+      }
+      const owner=explorerViewCamera.focus;
+      explorerViewCamera.focus=undefined;
+      const subject=owner&&layout.picks.find(p=>p.id===owner);
+      if(subject&&bounds.isEmpty()){
+        const center=new Vector3(...subject.world);
+        bounds.setFromCenterAndSize(center,level===0?new Vector3(.8,1.08,.56):new Vector3(.48,.36,.28));
+      }
+      motion.begin(scene,layout,level,key,bounds.isEmpty()?undefined:bounds,lastReset.current!==props.resetToken);
       lastReset.current=props.resetToken;
       st.approach=0;st.over=false;st.id="";st.q=0;st.cellPx=0;
     }
@@ -262,7 +293,7 @@ export function NavigationRig(props:Props){
     }
     motion.tick(now);
     const target=ctl.target;
-    explorerViewCamera.current={position:cam.position.toArray(),target:target.toArray()};
+    explorerViewCamera.current=captureView(cam,ctl,motion.key,motion.fitQ);
     Object.assign(window,{__gcViewCamera:explorerViewCamera.current});
     if(p){
       const kind=level===3?"tensor":level===4?"operation":null;

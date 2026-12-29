@@ -189,6 +189,9 @@ export function buildExplorerLayout(graph: ModelGraph, nav: ExplorerNav): Explor
     for (let i = 0; i < LOD0_CHAIN.length - 1; i++) {
       const a = lod0World(LOD0_CHAIN[i], spacingX);
       const b = lod0World(LOD0_CHAIN[i + 1], spacingX);
+      // Terminate at the glass instead of crossing the data plates.
+      if (!LOD0_CHAIN[i].startsWith("block/")) a.x += SOLID_HALF.lod0[0];
+      if (!LOD0_CHAIN[i+1].startsWith("block/")) b.x -= SOLID_HALF.lod0[0];
       routes.push({
         from: LOD0_CHAIN[i],
         to: LOD0_CHAIN[i + 1],

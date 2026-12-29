@@ -233,6 +233,7 @@ export function DistributionGrid3D({
 
   const handleClick = (ev: ThreeEvent<MouseEvent>) => {
     ev.stopPropagation();
+    if (ev.delta >= 5 || ev.button !== 0) return;
     const id = ev.instanceId;
     if (id == null || id < 0) return;
     onSelect(id);

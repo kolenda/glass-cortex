@@ -1,7 +1,9 @@
+import {vocabPanelCornerLocals} from "./vocabularyGridLayout";
+import {ioBounds} from "../scene/ioFraming";
 import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { Box3, PerspectiveCamera, Vector3 } from "three";
-import { explorerViewCamera } from "../scene/explorerZoom";
+import { captureView, restoreView, explorerViewCamera } from "../scene/explorerZoom";
 import { vocabLocalPosition } from "./vocabularyGridLayout";
 import { frameVocabularyPerspective, vocabOverlayInsets, vocabUserOrbit } from "./vocabularyCamera";
 
@@ -41,14 +43,12 @@ export function VocabularyNavigation({ fitToken, focusId, selected, onFocusDone,
   const lastFocus = useRef<number | null>(null);
   const lastSize = useRef(`${size.width}x${size.height}`);
 
+  useEffect(()=>{if(enabled)ioBounds(cam,vocabPanelCornerLocals(),()=>measureInsets(gl))},[cam,gl,enabled]);
   function applyPose(look: Vector3) {
     if (!ctl) return;
     ctl.target.copy(look);
     ctl.update?.();
-    explorerViewCamera.current = {
-      position: cam.position.toArray() as [number, number, number],
-      target: ctl.target.toArray() as [number, number, number],
-    };
+    explorerViewCamera.current=captureView(cam,ctl,"VocabularyNavigation");
   }
 
   function fitAll() {
@@ -77,9 +77,7 @@ export function VocabularyNavigation({ fitToken, focusId, selected, onFocusDone,
       explorerViewCamera.suspended = explorerViewCamera.current;
     }
     return () => {
-      if (!explorerViewCamera.restore && explorerViewCamera.suspended) {
-        explorerViewCamera.restore = explorerViewCamera.suspended;
-      }
+
       explorerViewCamera.suspended = null;
       vocabUserOrbit.active = false;
     };
@@ -90,11 +88,8 @@ export function VocabularyNavigation({ fitToken, focusId, selected, onFocusDone,
     const restore = explorerViewCamera.restore;
     if (restore && ctl) {
       explorerViewCamera.restore = null;
-      cam.position.fromArray(restore.position);
-      ctl.target.fromArray(restore.target);
-      cam.updateProjectionMatrix();
-      cam.updateMatrixWorld();
-      ctl.update?.();
+      restoreView(cam,ctl,restore);
+      vocabUserOrbit.active=true;
       lastFit.current = fitToken;
       return;
     }
@@ -102,7 +97,7 @@ export function VocabularyNavigation({ fitToken, focusId, selected, onFocusDone,
     if (lastFit.current !== fitToken) {
       lastFit.current = fitToken;
       fitAll();
-      requestAnimationFrame(() => fitAll());
+
     }
   }, [enabled, fitToken, cam, ctl]);
 
@@ -123,7 +118,6 @@ export function VocabularyNavigation({ fitToken, focusId, selected, onFocusDone,
 
   useEffect(() => {
     if (!enabled || !ctl) return;
-    const el = gl.domElement;
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.closest("input,textarea,select")) return;
       if (e.key === "Enter" && selected != null) {
@@ -134,37 +128,15 @@ export function VocabularyNavigation({ fitToken, focusId, selected, onFocusDone,
         focusToken(selected);
       }
     };
-    const anchor = new Vector3();
-    const onWheel = (ev: WheelEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      if (!ctl) return;
-      const dy = ev.deltaY;
-      if (!dy) return;
-      const k = Math.pow(0.92, dy / 120);
-      anchor.copy(ctl.target);
-      cam.position.sub(anchor).multiplyScalar(k).add(anchor);
-      cam.updateMatrixWorld();
-      vocabUserOrbit.active = true;
-      explorerViewCamera.current = {
-        position: cam.position.toArray() as [number, number, number],
-        target: ctl.target.toArray() as [number, number, number],
-      };
-    };
     window.addEventListener("keydown", onKey);
-    el.addEventListener("wheel", onWheel, { capture: true, passive: false });
     return () => {
       window.removeEventListener("keydown", onKey);
-      el.removeEventListener("wheel", onWheel, true);
     };
   }, [enabled, cam, ctl, gl, selected]);
 
   useFrame(() => {
     if (!enabled || !ctl) return;
-    explorerViewCamera.current = {
-      position: cam.position.toArray() as [number, number, number],
-      target: ctl.target.toArray() as [number, number, number],
-    };
+    explorerViewCamera.current=captureView(cam,ctl,"VocabularyNavigation");
   });
 
   return null;

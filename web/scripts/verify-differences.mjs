@@ -14,7 +14,7 @@ const REF = {
 };
 
 const browser = await chromium.launch();
-const page = await browser.newPage();
+const page = await browser.newPage({viewport:{width:1366,height:768},deviceScaleFactor:1});
 await page.goto(base, { waitUntil: "domcontentloaded", timeout: 120_000 });
 await page.waitForFunction(
   () => {

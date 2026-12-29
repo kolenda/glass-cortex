@@ -2,7 +2,7 @@ import { Box3, Vector3, Quaternion, Group, Mesh, InstancedMesh, type Object3D, t
 import { frameSubjectPerspective } from "./cameraFit";
 import { aabbCorners, type ExplorerLayout } from "./explorerLayout3d";
 import { navigation } from "./navigationModel";
-import { explorerViewCamera } from "./explorerZoom";
+import { restoreView, explorerViewCamera } from "./explorerZoom";
 import { navDiagnosticsStore } from "../navigation/navDiagnosticsStore";
 import { captureCameraPose } from "../navigation/navCameraPose";
 
@@ -48,7 +48,9 @@ export class CameraMotion {
   private departing:Mesh[]=[];
   clearDepartures(){
     for(const mesh of this.departing){
-      mesh.parent?.removeFromParent();
+      const group=mesh.parent;
+      mesh.removeFromParent();
+      if(group&&!group.children.length)group.removeFromParent();
       mesh.geometry.dispose();
       if(!Array.isArray(mesh.material))mesh.material.dispose();
       if(mesh instanceof InstancedMesh)mesh.dispose();
@@ -101,12 +103,13 @@ export class CameraMotion {
     this.start=pose(cam,ctl.target);
     navDiagnosticsStore.recordCamera(restore?"restore_before":"fit_before",captureCameraPose(cam,ctl),key,true);
     this.bounds.set(layout.sceneBounds.min,layout.sceneBounds.max);
+    if(focus)this.bounds.copy(focus);
     const fitBox=focus??this.bounds;
     const dest=fitBox.getCenter(new Vector3());
     const copy=cam.clone();
     frameSubjectPerspective(copy,cam.aspect,dest,aabbCorners(fitBox.min,fitBox.max),0.84);
     if(restore){
-      copy.position.fromArray(restore.position);dest.fromArray(restore.target);copy.lookAt(dest);
+      copy.fov=restore.fov??copy.fov;copy.updateProjectionMatrix();copy.position.fromArray(restore.position);dest.fromArray(restore.target);copy.lookAt(dest);
     }else if(level===3){
       const size=fitBox.getSize(new Vector3());
       const fill=0.68;
@@ -129,8 +132,8 @@ export class CameraMotion {
     }
     copy.updateMatrixWorld();
     this.end=pose(copy,dest);
-    this.fitQ=Math.max(.2,Math.min(1,footprint(copy,this.bounds)));
-    this.ms=initial||matchMedia("(prefers-reduced-motion: reduce)").matches?0:navigation.duration*remaining;
+    this.fitQ=restore?.qFit??Math.max(.2,Math.min(1,footprint(copy,this.bounds)));
+    this.ms=restore||initial||matchMedia("(prefers-reduced-motion: reduce)").matches?0:navigation.duration*remaining;
     this.t0=performance.now();this.active=true;this.progress=0;
     this.updates=[];
     this.parts=new Map();
@@ -210,6 +213,7 @@ export class CameraMotion {
       });
     }
     this.tick(this.t0);
+    if(restore)restoreView(cam,ctl,restore);
   }
   interrupt(){this.manual=true;}
   tick(now:number){

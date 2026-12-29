@@ -1,3 +1,4 @@
+import {fittedFill} from "../scene/ioFraming.ts";
 import { PerspectiveCamera, Vector3 } from "three";
 import { vocabLocalPosition, vocabPanelCornerLocals } from "./vocabularyGridLayout.ts";
 
@@ -98,6 +99,12 @@ export function frameOrientedPerspective(
   camera.lookAt(_look);
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld();
+  const projected=corners.map(p=>p.clone().project(camera));
+  const span=(axis:"x"|"y")=>{
+    const values=projected.map(p=>p[axis]);
+    return Math.max(...values)-Math.min(...values);
+  };
+  fittedFill.set(camera,Math.max(span("x")*insets.width/(2*usableW),span("y")*insets.height/(2*usableH)));
   return { distance, look: _look.clone() };
 }
 

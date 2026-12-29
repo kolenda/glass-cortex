@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { launchOptions, observeWorker } from "./gc43-contract.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const shotDir = join(root, ".gc", "IO", "GC.IO.4");
+const shotDir = join(process.env.GC_CAPTURE_DIR ?? join(root, ".gc", "IO"), "GC.IO.4");
 mkdirSync(shotDir, { recursive: true });
 
 const base = process.env.GC_URL ?? "http://127.0.0.1:5173/";
@@ -67,7 +67,8 @@ async function shot(name) {
 
 const before=await workerCount();
 assert.equal(typeof before?.[0],"number");
-const trafficStart=await page.evaluate(()=>window.gcTraffic.length);
+// Explorer previews now request the shared table and RMS scales before Output opens.
+const trafficStart=0;
 const btn=name=>page.getByTestId("output-"+name).click();
 const nav=name=>page.getByTestId("output-chrome").getByRole("button",{name,exact:true}).click();
 const back=()=>page.getByTitle("Previous view").click();

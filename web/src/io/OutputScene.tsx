@@ -1,8 +1,9 @@
+import {ioBounds} from "../scene/ioFraming";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { Line } from "@react-three/drei";
 import { Color, PerspectiveCamera, Vector3 } from "three";
-import { explorerViewCamera } from "../scene/explorerZoom";
+import { captureView, restoreView, explorerViewCamera } from "../scene/explorerZoom";
 import { ComponentPanel, FiberLines, GlassPlate, TraceMarker, useSharedHeatmap } from "./EmbeddingLookup3D";
 import { matrixLocalPosition, matrixUvToCell, vectorLocalPosition } from "./embeddingLayout";
 import { maxAbsOf } from "./embedding";
@@ -23,7 +24,7 @@ export type OutputProps=OutputPanelProps & {
   entries:VocabularyEntry[]|null; fitToken:number;
 };
 const extent:Record<OutputView,number[]> = {
-  overview:[8.5,2.7], dot:[5.95,3.15], matrix:[4.8,2.55], rms:[5.2,2.9], input:[1.7,1.43]
+  overview:[8.5,2.7], dot:[5.95,3.15], matrix:[5.6,2.85], rms:[5.2,2.9], input:[1.7,1.43]
 };
 function offset([x,y,z]:Point,[u,v,w]:Point,scale=1):Point{return [x+u*scale,y+v*scale,z+w*scale]}
 const cell=(p:Point)=>(j:number)=>offset(p,vectorLocalPosition(j));
@@ -45,29 +46,18 @@ function Camera({view,fitToken,labels}:{view:OutputView;fitToken:number;labels:A
     const corners=[-w,w].flatMap(x=>[-h,h].map(y=>new Vector3(x,y,0)));
     const bounds=vocabOverlayInsets(gl.domElement.getBoundingClientRect(),
       document.querySelector("[data-testid=output-chrome]")?.getBoundingClientRect()??null,14);
+    ioBounds(cam,corners,()=>bounds);
     const {look}=frameOrientedPerspective(cam,bounds,new Vector3(0,.27,0),corners,view==="matrix"?4:13,8,28,.98);
     ctl.target.copy(look);
-    if(restore){cam.position.fromArray(restore.position);ctl.target.fromArray(restore.target)}
-    ctl.update();
+    if(restore)restoreView(cam,ctl,restore);else ctl.update();
   },[cam,ctl,view,fitToken,size.width,size.height,gl]);
-  useEffect(()=>{
-    if(!ctl)return;
-    const el=gl.domElement;
-    const wheel=(ev:WheelEvent)=>{
-      ev.preventDefault();
-      const direction=cam.position.clone().sub(ctl.target);
-      cam.position.copy(ctl.target).add(direction.setLength(Math.min(200,Math.max(1,direction.length()*Math.exp(ev.deltaY*.001)))));
-      ctl.update();
-    };
-    el.addEventListener("wheel",wheel,{passive:false});
-    return ()=>{el.removeEventListener("wheel",wheel);setVocabularyLabels([])};
-  },[ctl,cam,gl]);
+  useEffect(()=>()=>setVocabularyLabels([]),[]);
   useFrame(()=>{
     if(!ctl)return;
     const key=cam.matrixWorld.elements.join()+size.width+","+size.height+labelKey;
     if(key===last.current)return;
     last.current=key;
-    explorerViewCamera.current={position:cam.position.toArray() as Point,target:ctl.target.toArray() as Point};
+    explorerViewCamera.current=captureView(cam,ctl,"OutputScene");
     const candidates=labels.flatMap(({point,text,sub},id)=>{
       const p=projectToCanvas(new Vector3(...point),cam,size.width,size.height);
       return p.visible?[{id:id+3000,text,sub,sx:p.x,sy:p.y,priority:1}]:[];
@@ -114,6 +104,7 @@ export function OutputScene(props:OutputProps) {
       <GlassPlate position={[0,0,0]} width={2.72} height={3.55}/>
       {heat&&<mesh material={heat} position={[0,0,.02]} onClick={e=>{
         e.stopPropagation();
+        if(e.delta>=5||e.button!==0)return;
         const c=e.uv&&matrixUvToCell(e.uv.x,e.uv.y,"overview",id);
         if(c){select(c.row);pick(c.col)}
       }}><planeGeometry args={[2.72,3.55]}/></mesh>}
@@ -152,9 +143,17 @@ export function OutputScene(props:OutputProps) {
     bundle(cell(g),cell(out),d.x?scales:null);
     if(d.r!=null)nodes.push(<TraceMarker key="r" point={r} radius={.15} color={new Color("#73baff")}/>);
   } else if(view==="matrix"){
-    const at=table([-2.43,-.23,0],1.1),target:Point=[2.19,-.23,.3];
+    const at=table([-3.65,-.23,0],1.1),target:Point=[-.32,-1.23,.3];
+    const input:Point=[-.32,1.24,.3],result:Point=[3.51,0,.68];
+    panel(input,d.x,delta+"x",value(d.x));
     panel(target,row,"W["+id+", :]",value(row));
     bundle(at,cell(target),row);
+    if(d.z!=null){
+      bundle(cell(input),()=>result,d.terms);
+      bundle(cell(target),()=>result,d.terms);
+      nodes.push(<TraceMarker key="z" point={result} radius={.15} color={new Color("#ffd764")}/>);
+      label(result,"Σ   "+delta+"logit "+id,fmt(d.z,6),.5);
+    }
   } else if(view==="input")panel([0,0,0],d.h,delta+"L4 output h",value(d.h));
   else {
     const input:Point=[-7,0,0],norm:Point=[-4.25,0,.22],mat:Point=[-1.02,0,0];

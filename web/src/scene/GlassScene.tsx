@@ -1,7 +1,10 @@
+import {explorerViewCamera} from "./explorerZoom";
+import {IoGestures} from "./IoGestures";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  Vector3,
   ACESFilmicToneMapping,
   NoToneMapping,
   OrthographicCamera,
@@ -126,6 +129,7 @@ export type EmbeddingSceneBinding = {
 };
 
 type ExplorerOverlay = {
+  preview?:import("./IoPreview").PreviewData;
   lod: 0 | 1 | 2;
   expandedLayer: number | null;
   onLodChange?: (lod: 0 | 1 | 2) => void;
@@ -170,6 +174,7 @@ type Props = {
   minAbs: number;
   fiberAnimate: boolean;
   cameraResetToken: number;
+  ioGestures?:{context:string;expand?:()=>void};
   onSemantic?: (cmd: SemanticCommand) => void;
   encoding?: "structure" | "activations" | "weights";
   snapA?: PositionSnapshot | null;
@@ -237,6 +242,27 @@ function Environment({ disableFog = false }: { disableFog?: boolean }) {
 const ortho = diagnosticView(window.location.search);
 
 function SceneContent(props: Props) {
+  const {gl}=useThree();
+  useEffect(()=>{
+    if(!props.ioGestures)return;
+    const canvas=gl.domElement;
+    // Touch pinch shares the wheel path. OrbitControls zoom stays disabled.
+    let distance=0;
+    const move=(e:TouchEvent)=>{
+      if(e.touches.length!==2){distance=0;return}
+      const [a,b]=[e.touches[0],e.touches[1]];
+      const next=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
+      if(distance>0&&next>0&&Math.abs(next-distance)>.25){
+        canvas.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,
+          clientX:(a.clientX+b.clientX)/2,clientY:(a.clientY+b.clientY)/2,
+          deltaY:Math.log(distance/next)/.0016}));
+      }
+      distance=next;
+    };
+    canvas.addEventListener("touchmove",move,{passive:true});
+    canvas.addEventListener("touchend",move);
+    return ()=>{canvas.removeEventListener("touchmove",move);canvas.removeEventListener("touchend",move)};
+  },[gl,!!props.ioGestures]);
   const [vocabHover, setVocabHover] = useState<number | null>(null);
   const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
   const embed3d = !!(!vocab3d && props.embedding?.active);
@@ -245,6 +271,57 @@ function SceneContent(props: Props) {
   // The R3F root may commit later than the DOM. Retire the old run before
   // its next draw, even while the replacement scene is still being built.
   const dataGroup = useRef<import("three").Group>(null);
+  // Preserve the last projected owner while the full Explorer unmounts.
+  const entrance=useRef({active:false,wasModel:false,start:0,x:0,y:0,scale:1});
+  const point=useMemo(()=>new Vector3(),[]);
+  useFrame(({camera,controls,scene})=>{
+    const group=dataGroup.current,m=entrance.current;
+    if(!group||!controls)return;
+    const target=(controls as unknown as {target:Vector3}).target;
+    if(!isolated3d){
+      group.position.set(0,0,0);group.scale.setScalar(1);
+      m.wasModel=!!props.explorer&&!props.explorer.detail;
+      m.active=false;
+      const owner=props.explorer?.selectedNodeId;
+      if(!m.wasModel||!owner){m.scale=1;return}
+      const tile=scene.getObjectByName("preview/"+owner);
+      if(!tile){m.scale=1;return}
+      tile.getWorldPosition(point);
+      const distance=point.distanceTo(camera.position);
+      point.project(camera);
+      m.x=point.x;m.y=point.y;
+      m.scale=Math.abs(m.x)<1&&Math.abs(m.y)<1&&Math.abs(point.z)<1?
+        Math.min(.9,Math.max(.09,(Number(tile.userData.span)*camera.projectionMatrix.elements[5])/(2*distance))):1;
+      return;
+    }
+    if(m.wasModel){
+      m.wasModel=false;
+      m.active=!explorerViewCamera.skipEntrance&&m.scale<1&&!matchMedia("(prefers-reduced-motion: reduce)").matches;
+      explorerViewCamera.skipEntrance=false;
+      m.start=performance.now();
+    }
+    if(!m.active)return;
+    const t=Math.min(1,(performance.now()-m.start)/380);
+    const remaining=(1-t)**3;
+    const scale=1-(1-m.scale)*remaining;
+    point.copy(target).project(camera);
+    point.x+=(m.x-point.x)*remaining;
+    point.y+=(m.y-point.y)*remaining;
+    group.position.copy(point.unproject(camera)).addScaledVector(target,-scale);
+    group.scale.setScalar(scale);
+    if(t===1){group.position.set(0,0,0);m.active=false}
+  });
+  useEffect(()=>{
+    const interrupt=()=>{
+      entrance.current.active=false;
+      dataGroup.current?.scale.setScalar(1);
+      dataGroup.current?.position.set(0,0,0);
+    };
+    const host=gl.domElement.parentElement!;
+    host.addEventListener("pointerdown",interrupt,true);
+    host.addEventListener("wheel",interrupt,true);
+    return ()=>{host.removeEventListener("pointerdown",interrupt,true);host.removeEventListener("wheel",interrupt,true)};
+  },[gl]);
   useFrame(() => {
     if (dataGroup.current) dataGroup.current.visible = props.sourceCurrent?.() ?? true;
   });
@@ -387,7 +464,7 @@ function SceneContent(props: Props) {
       ) : null}
       {!isolated3d && props.explorer ? (
         <>
-          <ExplorerScene3D
+          <ExplorerScene3D preview={props.explorer.preview}
             lod={props.explorer.lod}
             expandedLayer={props.explorer.expandedLayer}
             selectedNodeId={props.explorer.selectedNodeId}
@@ -502,6 +579,7 @@ function SceneContent(props: Props) {
           <NavigationDiagnosticGraphics />
         </>
       ) : null}
+      {isolated3d && props.ioGestures && <IoGestures {...props.ioGestures} up={()=>props.onSemantic?.({type:"up"})}/>}
       {!ortho && <OrbitControls
         makeDefault
         mouseButtons={{LEFT:0,MIDDLE:2,RIGHT:2}}

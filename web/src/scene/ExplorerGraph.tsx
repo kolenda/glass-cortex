@@ -84,6 +84,7 @@ export function ExplorerGraph({
               type="button"
               className={selectedNodeId === n.id ? "active" : ""}
               onClick={() => onSelectNode(n)}
+              onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();e.stopPropagation();onExpandNode?.(n)}}}
               onDoubleClick={() => {
                 onExpandNode?.(n);
               }}

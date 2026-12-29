@@ -1,3 +1,4 @@
+import { ioRoute } from "./ioNavigation.ts";
 import {
   GC_WEIGHT_TOKEN_EMBED,
   GC_WEIGHT_W1,
@@ -83,6 +84,7 @@ export function parentId(level:number, layer:number|null, owner?:string) {
   return level===2?"layers":level===1?"model":null;
 }
 export function canEnter(level:number, id:string, stage:number|undefined, loaded:boolean) {
+  if(level===1 && ioRoute(id)) return true;
   if(level===0) return !!id;
   if(level===1 && /^(panel|block)\//.test(id)) return true;
   if(level===3) return loaded && id.startsWith("matrix/");

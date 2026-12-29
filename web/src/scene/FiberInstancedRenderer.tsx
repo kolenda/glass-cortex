@@ -178,6 +178,16 @@ export function FiberInstancedRenderer({
   const matO = useMemo(() => makeMat(), []);
   const matS = useMemo(() => makeMat(), []);
   const matB = useMemo(() => makeMat(), []);
+  useEffect(() => () => {
+    geoO.dispose();
+    geoS.dispose();
+    geoB.dispose();
+  }, [geoO, geoS, geoB]);
+  useEffect(() => () => {
+    matO.dispose();
+    matS.dispose();
+    matB.dispose();
+  }, [matO, matS, matB]);
 
   const hasSel = fibers.some((f) => f.role === "incoming" || f.role === "outgoing");
   const overviewFibers = hasSel ? [] : fibers;

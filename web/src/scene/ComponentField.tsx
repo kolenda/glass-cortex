@@ -73,6 +73,12 @@ export function ComponentField({
       }),
     [],
   );
+  useEffect(() => () => {
+    coreGeo.dispose();
+    glowGeo.dispose();
+    coreMat.dispose();
+    glowMat.dispose();
+  }, [coreGeo, glowGeo, coreMat, glowMat]);
   const capacity = LAYERS * DIM;
 
   useEffect(() => {

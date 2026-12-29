@@ -21,7 +21,7 @@ const TOL = 0.02;
 async function main() {
   const base = process.env.GC_URL ?? "http://127.0.0.1:5173";
   const browser = await chromium.launch();
-  const page = await browser.newPage();
+  const page = await browser.newPage({viewport:{width:1366,height:768},deviceScaleFactor:1});
   await page.goto(base, { waitUntil: "domcontentloaded", timeout: 120_000 });
   await page.waitForFunction(
     () => {

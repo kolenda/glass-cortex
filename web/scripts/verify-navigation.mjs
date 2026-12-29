@@ -132,22 +132,41 @@ async function main() {
 
   await page.getByTestId("explorer-lod-0").click();
   await page.waitForFunction(() => window.__gcNav?.level === 0);
-  const block = await subject(page, "block/2");
-  await page.mouse.move(block.x, block.y);
-  let entered = false;
-  for (let i = 0; i < 30; i++) {
-    await page.mouse.wheel(0, -160);
-    if ((await level(page)) === 1) {
-      entered = true;
-      break;
+  // Hold only transition time. Real wheel events still drive both directions.
+  await page.evaluate(async () => {
+    const {CameraMotion}=await import("/src/scene/CameraMotion.ts");
+    document.addEventListener("wheel", () => window.__gcWheelCount++, true);
+    const tick=CameraMotion.prototype.tick;
+    CameraMotion.prototype.tick=function(now){
+      const hold=this.fromLevel===0 && this.level===1 && this.ms && window.__holdAt;
+      return tick.call(this,hold?this.t0+this.ms*hold:now);
+    };
+  });
+  for(const fraction of [.25,.5,.75]){
+    const block = await subject(page, "block/2");
+    await page.mouse.move(block.x, block.y);
+    const start=await page.evaluate(f=>{window.__holdAt=f;return window.__gcRoute()},fraction);
+    await page.evaluate(() => { window.__gcWheelCount=0; });
+    let entered = false;
+    for (let i = 0; i < 30; i++) {
+      await page.mouse.wheel(0, -160);
+      await page.waitForFunction(n => window.__gcWheelCount >= n, i + 1);
+      if ((await level(page)) === 1) {
+        entered = true;
+        break;
+      }
     }
-  }
-  if (!entered) throw new Error("reversal setup did not enter LOD1");
-  await page.mouse.wheel(0, 220);
-  await page.waitForTimeout(150);
-  const rev = await page.evaluate(() => ({ level: window.__gcNav?.level, transition: window.__gcNav?.transition, wheels: window.__gcWheels, last: window.__gcLastCmd }));
-  if (rev.level !== 0) throw new Error(`reversal stayed ${JSON.stringify(rev)}`);
+    if (!entered) throw new Error("reversal setup did not enter LOD1");
+    await page.waitForFunction(f => Math.abs(window.__gcNav?.transition?.progress-f)<.00001 && !window.__gcNav.pending, fraction, {timeout:3000});
+    await page.mouse.wheel(0, 220);
+    await page.waitForFunction(() => window.__gcNav?.level === 0 && !window.__gcNav.transition, undefined, {timeout:5000});
+    const rev = await page.evaluate(() => ({ level: window.__gcNav?.level, transition: window.__gcNav?.transition, wheels: window.__gcWheels, last: window.__gcLastCmd }));
+    if (rev.level !== 0) throw new Error(`reversal stayed ${JSON.stringify(rev)}`);
 
+    const end=await page.evaluate(()=>window.__gcRoute());
+    if(start.past!==end.past||start.future!==end.future||start.key!==end.key) throw Error("reversal changed history");
+    console.log("PASS reversal",fraction,start.past,end.past);
+  }
   await browser.close();
   console.log("verify-navigation: OK");
 }

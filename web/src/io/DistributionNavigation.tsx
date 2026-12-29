@@ -1,7 +1,8 @@
+import {ioBounds} from "../scene/ioFraming";
 import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { Box3, PerspectiveCamera, Vector3 } from "three";
-import { explorerViewCamera } from "../scene/explorerZoom";
+import { captureView, restoreView, explorerViewCamera } from "../scene/explorerZoom";
 import { distOverlayInsets, frameOrientedPerspective, vocabUserOrbit } from "./vocabularyCamera";
 import {
   DIST_VIEWS,
@@ -65,14 +66,12 @@ export function DistributionNavigation({
   const lastFocus = useRef<number | null>(null);
   const lastSize = useRef(`${size.width}x${size.height}`);
 
+  useEffect(()=>{if(enabled)ioBounds(cam,distributionFitCornersFromRange(fitMinZ,fitMaxZ),()=>measureInsets(gl))},[cam,gl,enabled,fitMinZ,fitMaxZ]);
   function applyPose(look: Vector3) {
     if (!ctl) return;
     ctl.target.copy(look);
     ctl.update?.();
-    explorerViewCamera.current = {
-      position: cam.position.toArray() as [number, number, number],
-      target: ctl.target.toArray() as [number, number, number],
-    };
+    explorerViewCamera.current=captureView(cam,ctl,"DistributionNavigation");
   }
 
   function fitAll() {
@@ -117,11 +116,7 @@ export function DistributionNavigation({
       explorerViewCamera.suspended = explorerViewCamera.current;
     }
     return () => {
-      // StrictMode replays mount effects before the first frame. That cleanup
-      // is not a departure and must not overwrite the history pose.
-      if (painted.current && !explorerViewCamera.restore && explorerViewCamera.suspended) {
-        explorerViewCamera.restore = explorerViewCamera.suspended;
-      }
+
       explorerViewCamera.suspended = null;
       vocabUserOrbit.active = false;
     };
@@ -140,10 +135,7 @@ export function DistributionNavigation({
     if (explorerViewCamera.restore) {
       const pose = explorerViewCamera.restore;
       explorerViewCamera.restore = null;
-      cam.position.fromArray(pose.position);
-      cam.fov = DIST_VIEWS[view].fov;
-      cam.updateProjectionMatrix();
-      applyPose(new Vector3(...pose.target));
+      restoreView(cam,ctl,pose);vocabUserOrbit.active=true;
       return;
     }
     if (shouldFit) {
@@ -170,7 +162,6 @@ export function DistributionNavigation({
 
   useEffect(() => {
     if (!enabled || !ctl) return;
-    const el = gl.domElement;
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.closest("input,textarea,select")) return;
       if ((e.key === "Enter" || e.key.toLowerCase() === "f") && selected != null) {
@@ -178,37 +169,16 @@ export function DistributionNavigation({
         focusToken(selected);
       }
     };
-    const anchor = new Vector3();
-    const onWheel = (ev: WheelEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const dy = ev.deltaY;
-      if (!dy) return;
-      const k = Math.pow(0.92, dy / 120);
-      anchor.copy(ctl.target);
-      cam.position.sub(anchor).multiplyScalar(k).add(anchor);
-      cam.updateMatrixWorld();
-      vocabUserOrbit.active = true;
-      explorerViewCamera.current = {
-        position: cam.position.toArray() as [number, number, number],
-        target: ctl.target.toArray() as [number, number, number],
-      };
-    };
     window.addEventListener("keydown", onKey);
-    el.addEventListener("wheel", onWheel, { capture: true, passive: false });
     return () => {
       window.removeEventListener("keydown", onKey);
-      el.removeEventListener("wheel", onWheel, true);
     };
   }, [enabled, cam, ctl, gl, selected, heights]);
 
   useFrame(() => {
     if (!enabled || !ctl) return;
     painted.current = true;
-    explorerViewCamera.current = {
-      position: cam.position.toArray() as [number, number, number],
-      target: ctl.target.toArray() as [number, number, number],
-    };
+    explorerViewCamera.current=captureView(cam,ctl,"DistributionNavigation");
     const w = window as Window & {
       __gcDistCamera?: { position: number[]; target: number[]; view: DistView };
     };

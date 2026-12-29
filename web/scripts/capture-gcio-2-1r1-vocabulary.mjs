@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { launchOptions, observeWorker } from "./gc43-contract.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const shotDir = join(root, ".gc", "IO", "GC.IO.2.1R1");
+const shotDir = join(process.env.GC_CAPTURE_DIR ?? join(root, ".gc", "IO"), "GC.IO.2.1R1");
 mkdirSync(shotDir, { recursive: true });
 
 const base = process.env.GC_URL ?? "http://127.0.0.1:5173/";
