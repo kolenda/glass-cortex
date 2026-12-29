@@ -18,7 +18,8 @@ No installation or API key required.
 - Explore transformer components and activations in an interactive 3D scene, from layers down to individual computations.
 - Compare two prompts using side A, side B and Δ (B − A), or inspect positions along a generation timeline.
 - Inspect attention by layer, head and token, and examine model weights, activations and contributions.
-- Explore the vocabulary and output distribution in 3D, and trace a token’s embedding row through its 64 components to the captured input of layer L0.
+- Explore text, vocabulary, embeddings and output distribution in 3D, with spatial previews integrated into Explorer navigation. Trace text through UTF-8 bytes and token IDs, and follow an embedding row to layer L0.
+- Inspect final RMSNorm and vocabulary projection, and generate tokens while exploring the generation timeline.
 - Compute sensitivity on demand and display selected connections between layers in Fibers.
 - Run inference locally in the browser with WebAssembly; no inference backend is required.
 
@@ -28,7 +29,7 @@ The Explorer shows the attention output projection **Wo** as a 64 × 64 weight m
 
 ## Getting started
 
-Follow the local setup below and open the development URL. The initial comparison uses `The dog runs` as A and `The cat runs` as B. Select a token, switch between A, B and Δ, and explore a layer in Explorer. In Fibers, choose **Compute sensitivity** to show sensitivity connections for the selected positions.
+Open the live demo or follow the local setup below. The initial Compare uses `The dog runs` as A and `The cat runs` as B. Select a token and switch between A, B and Δ. Open Explorer and navigate into a layer or a spatial Text, Embedding or Output preview; use the navigation controls to return. Try Generate to extend a prompt and inspect its timeline. In Fibers, choose **Compute sensitivity** to show sensitivity connections for the selected positions.
 
 ## How it works
 
@@ -58,7 +59,7 @@ npm run dev
 
 Open the local development URL printed by Vite. The model and tokenizer are downloaded separately and validated against pinned hashes. The build script puts the runtime in `public/wasm/`. On Linux, use the WASM build commands in the [Pages workflow](.github/workflows/pages.yml), then fetch the model and run the npm commands above.
 
-For a production build, run `npm run build` in `web/`, followed by `npm run preview` to serve it locally. For the GitHub Pages base path, use `npm run build -- --base=/glass-cortex/`.
+For a production build, run `npm run build` in `web/`, followed by `npm run preview` to serve it locally. For the GitHub Pages base path, use `npm run build -- --base=/glass-cortex/`, then `npm run preview -- --base=/glass-cortex/` and open the printed URL.
 
 ## Testing
 
@@ -73,7 +74,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## Limitations
 
-Stories260K is a small model trained on English stories, not a general-purpose language model. Results depend on tokenization and selected positions, and numeric values are subject to floating-point precision. Computing sensitivity can take time. A WebGL-capable browser is needed for the 3D view.
+Stories260K is a small model trained on English stories, not a general-purpose language model. Results depend on tokenization and selected positions, and numeric values are subject to floating-point precision. Computing sensitivity can take time. A modern browser with WebGL and WebAssembly enabled is required. Performance depends on the device and graphics driver; software rendering can be slow.
 
 ## Credits and License
 
