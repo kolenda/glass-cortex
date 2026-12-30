@@ -1,3 +1,4 @@
+import { PlateOutline } from "./PlateOutline";
 import { Billboard } from "@react-three/drei";
 import { useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
 import { useEffect, useMemo, useRef } from "react";
@@ -252,10 +253,7 @@ export function DistributionGrid3D({
         <planeGeometry args={[extent.width + 0.28, extent.height + 0.22]} />
         <meshBasicMaterial color="#152033" transparent opacity={0.32} depthWrite={false} side={DoubleSide} toneMapped={false} />
       </mesh>
-      <mesh position={[0, 0, 0]} renderOrder={-1} raycast={() => {}}>
-        <planeGeometry args={[extent.width + 0.28, extent.height + 0.22]} />
-        <meshBasicMaterial color="#88ccff" transparent opacity={0.22} depthWrite={false} side={DoubleSide} toneMapped={false} wireframe />
-      </mesh>
+      <PlateOutline width={extent.width + 0.28} height={extent.height + 0.22} opacity={0.22} z={0} />
       <instancedMesh
         ref={stemRef}
         args={[stemGeo, stemMat, VOCAB_TOKEN_COUNT]}

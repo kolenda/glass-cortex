@@ -1,3 +1,4 @@
+import { PlateOutline } from "./PlateOutline";
 import { Billboard, Line } from "@react-three/drei";
 import { useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -105,10 +106,7 @@ export function GlassPlate({
         <planeGeometry args={[width + 0.22, height + 0.18]} />
         <meshBasicMaterial color="#0b1220" transparent opacity={0.5} depthWrite={false} toneMapped={false} />
       </mesh>
-      <mesh position={[0, 0, -0.05]} renderOrder={-1} raycast={() => {}}>
-        <planeGeometry args={[width + 0.22, height + 0.18]} />
-        <meshBasicMaterial color="#88ccff" transparent opacity={0.2} depthWrite={false} side={DoubleSide} toneMapped={false} wireframe />
-      </mesh>
+      <PlateOutline width={width + 0.22} height={height + 0.18} opacity={0.2} z={-0.05} />
     </group>
   );
 }

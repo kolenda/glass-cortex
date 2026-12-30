@@ -6,6 +6,7 @@ This release expands the browser-based transformer explorer with spatial input a
 - Explore the vocabulary, embedding lookup and output distribution, including final RMSNorm and vocabulary projection.
 - Navigate between spatial Text, Embedding and Output previews and the Explorer, with integrated camera navigation.
 - Compare prompts and inspect model computations, or generate tokens and explore the timeline.
+- Updated 3D panel outlines and a new illustrated README with ten Full HD screenshots.
 
 A browser with WebGL and WebAssembly enabled is required. Inference runs locally in the browser. See the [README](README.md) for setup and a first exploration.
 
