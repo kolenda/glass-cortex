@@ -1,4 +1,5 @@
 import { ioRoute } from "./scene/ioNavigation";
+import { presentationState as makePresentationState } from "./inspection/presentationState";
 import { VocabularyPanel, VocabularyInspector, type VocabularyView } from "./io/VocabularyPanel";
 import { VocabularyExplorerChrome } from "./io/VocabularyExplorerChrome";
 import { VocabularyLabelOverlay } from "./io/VocabularyLabelOverlay";
@@ -66,6 +67,7 @@ import { TokenStrip } from "./inspection/TokenStrip";
 import { useInspection } from "./inspection/useInspection";
 import type { PositionSnapshot } from "./inspection/types";
 import { createInspectionCoordinator, type InspectionCoordinator } from "./inspection/inspectionCoordinator";
+import { usePresentation } from "./inspection/usePresentation";
 import { useInspectionStore } from "./inspection/useInspectionStore";
 import { sceneFromFrame } from "./inspection/frameScene";
 import { InspectionDataSource } from "./inspection/InspectionDataSource";
@@ -418,7 +420,7 @@ export function App() {
         setDiffHits(msg.report.hits);
         setDiffNext(msg.report.nextCursor);
         setDiffStatus(
-          `${msg.report.hits.length} hits · compared ${msg.report.compared} · linear pairs ${msg.report.linearPairs}`,
+          `${msg.report.hits.length} hits · compared ${msg.report.compared} · skipped ${msg.report.skipped} · linear pairs ${msg.report.linearPairs}`,
         );
       }
     };
@@ -455,7 +457,9 @@ export function App() {
     },
     [dispatchTimeline, generateLive, pickToken, timelineSnap.sides],
   );
-  const displayed = inspectionState.displayed;
+  const presentation = usePresentation(inspectionState.displayed, `${shellMode}/${timelineSnap.runId}/${timelineSnap.playback === "playing" ? "play" : timelineSnap.k}`);
+  const displayed = presentation.candidate;
+  const presentationState = makePresentationState(inspectionState, displayed);
   function vocabularyPromptIds(side: "A" | "B"): readonly number[] | null {
     const frame = displayed?.[side];
     const source = frame?.source;
@@ -565,6 +569,12 @@ export function App() {
   const [encodingNote, setEncodingNote] = useState("");
   const [selectedOverlay, setSceneOverlay] = useState<"none" | "temporal">("none");
   const sceneOverlay = dataSide === "diff" ? "none" : selectedOverlay;
+  const presentationAddress = JSON.stringify([presentation.candidateId, viewMode, dataSide, explorerDetail?.ownerId, explorerDetail?.mode, explorerDetail?.outputIndex, explorerHead, encoding, sceneOverlay, linkMode, inputOpen, outputView, embeddingOpen, vocabularyOpen, distribution, embeddingIdA, embeddingIdB, embeddingDim, embeddingMatrixMode, outputDim, vocabularySelected, vocabularyView.surface]);
+  const presentationSerial = useRef(0);
+  const presentationKey = useMemo(() => `${presentationAddress.slice(0, -1)},${++presentationSerial.current}]`, [presentationAddress]);
+  const presentationPending = presentation.useCommit(presentationKey);
+  const presentationCovered = !!displayed && presentationPending && !!window.WebGL2RenderingContext;
+
   useEffect(() => {
     inspectionCoord?.setTemporalWanted(sceneOverlay === "temporal");
   }, [inspectionCoord, sceneOverlay]);
@@ -646,6 +656,7 @@ export function App() {
   const [diffCol, setDiffCol] = useState("");
   const diffReq = useRef(0);
   const [diffHits, setDiffHits] = useState<DiffHit[]>([]);
+  const [diffConsumer, setDiffConsumer] = useState<{ layer: number; stage: number } | null>(null);
   const [diffStatus, setDiffStatus] = useState("Open Differences to rank the current positions.");
   const diffPairKey = useRef<string | null>(null);
   const analysisRunIdRef = useRef(0);
@@ -762,7 +773,7 @@ export function App() {
   function snapshot() {
     return {distribution,sourceA:displayed?.A.source,sourceB:displayed?.B.source,lod:explorerLod,block:explorerBlock,nodeId:explorerNodeId,head:explorerHead,detail:explorerDetail,
       camera:explorerViewCamera.current,flat:matrixPickedFlat,rankingCandidate,rankingLimit,distView,distVisualScale,mode:viewMode,selection,side:dataSide,
-      term:traceTermIndex,diffOpen,diffCursor,diffKey:rankingKey(),diffNext,diffStatus,diffScope,diffMetric,diffRelative,diffRow,diffCol,
+      term:traceTermIndex,diffOpen,diffCursor,diffKey:rankingKey(),diffHits,diffPair:diffPairKey.current,diffConsumer,diffNext,diffStatus,diffScope,diffMetric,diffRelative,diffRow,diffCol,
       vocabularyOpen,vocabularySelected,vocabularyView,positionA,positionB,linkMode,encoding,treeScroll:document.querySelector(".gc-explorer-nav-col")?.scrollTop??0,scroll:document.querySelector(".gc-explorer-inspector-col")?.scrollTop??0,
       inputOpen,inputView:inputPanel.view,outputView,outputDim,embeddingOpen,embeddingIdA,embeddingIdB,embeddingPosA,embeddingPosB,embeddingDim,embeddingMatrixMode};
   }
@@ -849,6 +860,8 @@ export function App() {
     parents.current=ancestry(from,to);
   });
   function restore(v:Visit){
+    workerRef.current?.postMessage({ type: "cancelAnalysis", requestId: diffReq.current });
+    diffReq.current = ++reqId.current;
     pendingVisit.current=null;
     setDistribution(v.distribution);
     explorerViewCamera.suspended=null;
@@ -868,10 +881,11 @@ export function App() {
     setAttHead(v.head);setExplorerDetail(v.detail);setMatrixPickedFlat(v.flat);setRankingCandidate(v.rankingCandidate);setRankingLimit(v.rankingLimit ?? 5);setDistView(v.distView ?? "perspective");setDistVisualScale(v.distVisualScale ?? "linear");setTraceTermIndex(v.term);
     setViewMode(v.mode);setSelection(v.selection);setDataSide(v.side);setLinkMode(v.linkMode);setEncoding(v.encoding);
     setDiffOpen(v.diffOpen);setDiffCursor(v.diffCursor);
-    if (v.diffKey===rankingKey() && diffPairKey.current && diffPairKey.current === currentPairKey()) {
-      setDiffNext(v.diffNext);setDiffStatus(v.diffStatus);
+    setDiffConsumer(v.diffConsumer);
+    if (v.diffPair && v.diffPair === currentPairKey()) {
+      setDiffHits(v.diffHits);diffPairKey.current=v.diffPair;setDiffNext(v.diffNext);setDiffStatus(v.diffStatus);
     } else {
-      setDiffHits([]);setDiffNext(undefined);setDiffStatus("Open Differences to rank the current positions.");
+      diffPairKey.current=null;setDiffHits([]);setDiffNext(undefined);setDiffStatus("Open Differences to rank the current positions.");
     }
     setDiffScope(v.diffScope);setDiffMetric(v.diffMetric);setDiffRelative(v.diffRelative);
     setDiffRow(v.diffRow);setDiffCol(v.diffCol);
@@ -1649,12 +1663,12 @@ export function App() {
   }, []);
 
   const refreshDiff = useCallback(
-    (metric: DiffMetric = diffMetric, rowText = diffRow, colText = diffCol, cursor = diffCursor) => {
+    (metric: DiffMetric = diffMetric, rowText = diffRow, colText = diffCol, cursor = diffCursor, consumerOf = diffConsumer) => {
       const frame = displayedRef.current;
       const paused = !generateLive || timelineSnap.playback === "paused";
       const sourceA = frame?.A.source ?? null;
       const sourceB = frame?.B.source ?? null;
-      if (!paused || inspectionState.computeBlocked) {
+      if (!paused || inspectionState.computeBlocked || presentationCovered) {
         setDiffStatus("Differences need a matching paused pair.");
         setDiffHits([]);
         return;
@@ -1672,18 +1686,24 @@ export function App() {
       }
       const rowSet = rowText.trim() !== "" && Number.isFinite(Number(rowText));
       const colSet = colText.trim() !== "" && Number.isFinite(Number(colText));
+      if ([rowText, colText].some(v => v.trim() !== "" && (!Number.isInteger(Number(v)) || Number(v) < 0))) {
+        workerRef.current.postMessage({ type: "cancelAnalysis", requestId: diffReq.current });
+        diffReq.current = ++reqId.current;
+        setDiffHits([]); setDiffNext(undefined); setDiffStatus("Indices must be non-negative integers.");
+        return;
+      }
       const requestId = ++reqId.current;
       diffReq.current = requestId;
       const scopeLayer = explorerSelected?.layer;
       const scopeStage = explorerSelected?.stage;
-      // A specified consumer row on a linear operator addresses its input activation.
-      const consumer = rowSet && colSet && (metric === "signFlip" || metric === "activation")
+      // Only a component or tensor scope maps an operator to its input activation.
+      const consumer = (diffScope === "component" || diffScope === "tensor") && colSet && (metric === "signFlip" || metric === "activation")
         ? LINEAR_SPECS.find(s => s.stage === scopeStage && s.layers.includes(scopeLayer ?? -1)) : undefined;
       const layer =
         diffScope === "model" ? undefined : diffScope === "block" ? (explorerBlock ?? scopeLayer) : scopeLayer;
       const stage = diffScope === "component" || diffScope === "tensor" ? scopeStage : undefined;
       setDiffOpen(true);
-      setDiffStatus("Ranking…");
+      setDiffHits([]);setDiffNext(undefined);setDiffStatus("Ranking…");
       diffPairKey.current = currentPairKey();
       workerRef.current.postMessage({
         type: "analyzeDifferences",
@@ -1695,19 +1715,20 @@ export function App() {
         positionB: sourceB?.p ?? positionB,
         sourceA: sourceA ?? undefined,
         sourceB: sourceB ?? undefined,
-        layer: consumer ? scopeLayer : layer,
-        stage: consumer?.inStage ?? stage,
+        layer: consumerOf ? consumerOf.layer : layer,
+        stage: consumerOf ? undefined : consumer?.inStage ?? stage,
+        consumerOf: consumerOf ?? undefined,
         metrics: [metric],
         filters: {
-          col: colSet ? Number(colText) : undefined,
-          row: metric === "contribution" && rowSet ? Number(rowText) : undefined,
+          col: (metric === "contribution" || metric === "activation" || metric === "signFlip") && colSet ? Number(colText) : (metric === "activation" || metric === "signFlip") && rowSet ? Number(rowText) : undefined,
+          row: metric !== "activation" && metric !== "signFlip" && rowSet ? Number(rowText) : undefined,
           relative: diffRelative,
         },
         limit: 50,
         cursor,
       });
     },
-    [currentPairKey, diffCol, diffCursor, diffMetric, diffRelative, diffRow, diffScope, explorerBlock, explorerSelected, generateLive, inspectionState.computeBlocked, positionA, positionB, result, timelineSnap.playback, timelineSnap.runId, useLiveFrame],
+    [presentationCovered, currentPairKey, diffCol, diffConsumer, diffCursor, diffMetric, diffRelative, diffRow, diffScope, explorerBlock, explorerSelected, generateLive, inspectionState.computeBlocked, positionA, positionB, result, timelineSnap.playback, timelineSnap.runId, useLiveFrame],
   );
 
   function openDiffHit(hit:DiffHit){
@@ -2028,7 +2049,7 @@ export function App() {
               />
             </aside>
             {divider("tree")}
-            <section className="scene-stage" aria-label="Explorer 3D">
+            <section className="scene-stage" aria-label="Explorer 3D" data-presentation-covered={presentationCovered} data-presentation-error={presentation.failure ?? undefined} inert={presentationCovered}>
               {inputActive && <InputChrome panel={inputPanel} lag={displayed?.lag.label}/>}
               {outputPanel && <OutputChrome {...outputPanel}/>}
               {embedding3dActive ? (
@@ -2091,7 +2112,7 @@ export function App() {
                   shellMode={shellMode}
                   generateLive={generateLive}
                   hasCompare={!!result?.ok}
-                  state={inspectionState}
+                  state={presentationState}
                 />
               ) : null}
               {(viewMode === "explorer" || viewMode === "fibers") && encoding !== "structure" && !vocabulary3dActive && !dist3dActive && !embedding3dActive && !inputActive && !outputActive ? (
@@ -2117,6 +2138,9 @@ export function App() {
                 </div>
               ) : null}
               <GlassScene
+                presentationKey={presentationKey}
+                onPresented={presentation.drawn}
+                onPresentationError={presentation.failed}
                 sourceCurrent={displayed ? () =>
                   coordinatorRef.current?.store.getFrame()?.target.sourceEpoch === displayed.target.sourceEpoch
                   : undefined}
@@ -2266,7 +2290,7 @@ export function App() {
               </div>}
             </section>
             {divider("inspector")}
-            <aside className="gc-explorer-inspector-col" aria-label="Component inspector">
+            <aside className="gc-explorer-inspector-col" aria-label="Component inspector" data-presentation-covered={presentationCovered} data-presentation-error={presentation.failure ?? undefined} inert={presentationCovered}>
               {inputActive && <InputInspector panel={inputPanel}/>}
               {explorerSelected && ioRoute(explorerSelected.id) && !explorerDetail && !inputActive && !outputActive && !embeddingOpen && !vocabularyOpen && !dist3dActive && !explorerSelected.id.startsWith("input/") && !["output","output/final_rms","output/projection"].includes(explorerSelected.id) &&
                 <button onClick={()=>onExplorerExpand(explorerSelected)}>Open {explorerSelected.label} in 3D</button>}
@@ -2325,7 +2349,7 @@ export function App() {
                   shellMode={shellMode}
                   generateLive={generateLive}
                   hasCompare={!!result?.ok}
-                  state={inspectionState}
+                  state={presentationState}
                   badges
                 />
               ) : null}
@@ -2424,6 +2448,7 @@ export function App() {
               {explorerDetail?.mode === "operation" && operationTrace && explorerDetail.termIndex != null && explorerDetail.tensor ? (
                 <PinnedValueTable
                   trace={operationTrace}
+                  traceA={traceA}
                   traceB={operationTraceB}
                   termIndex={explorerDetail.termIndex}
                   snap={snapAView}
@@ -2445,19 +2470,23 @@ export function App() {
                   hasNext={diffNext != null}
                   onMetric={(m) => {
                     setDiffMetric(m);
+                    setDiffConsumer(null);
+                    setDiffRow("");setDiffCol("");
                     setDiffCursor(0);
-                    refreshDiff(m, diffRow, diffCol, 0);
+                    refreshDiff(m, "", "", 0, null);
                   }}
                   onScope={(s) => {
-                    setDiffScope(s);
-                    setDiffCursor(0);
+                    setDiffScope(s);setDiffConsumer(null);
+                    setDiffHits([]);setDiffNext(undefined);setDiffStatus("Update to apply scope.");
+                    diffReq.current = ++reqId.current;setDiffCursor(0);
                   }}
                   onRelative={(v) => {
                     setDiffRelative(v);
-                    setDiffCursor(0);
+                    setDiffHits([]);setDiffNext(undefined);setDiffStatus("Update to apply scale.");
+                    diffReq.current = ++reqId.current;setDiffCursor(0);
                   }}
-                  onRow={setDiffRow}
-                  onCol={setDiffCol}
+                  onRow={(v) => { setDiffRow(v); setDiffHits([]); setDiffNext(undefined); setDiffStatus("Update to apply filters."); diffReq.current = ++reqId.current; }}
+                  onCol={(v) => { setDiffCol(v); setDiffHits([]); setDiffNext(undefined); setDiffStatus("Update to apply filters."); diffReq.current = ++reqId.current; }}
                   onRefresh={() => {
                     setDiffCursor(0);
                     refreshDiff(diffMetric, diffRow, diffCol, 0);
@@ -2483,11 +2512,14 @@ export function App() {
                       explainPickedValue(j, i, explorerSelected);
                       return;
                     }
+                    commitEntry(currentEntry());
+                    const source = { layer: hit.target.layer, stage: hit.target.stage };
+                    setDiffConsumer(source);
                     setDiffMetric("contribution");
                     setDiffRow("");
                     setDiffCol(String(i));
                     setDiffCursor(0);
-                    refreshDiff("contribution", "", String(i), 0);
+                    refreshDiff("contribution", "", String(i), 0, source);
                   }}
                 />
               ) : null}
@@ -2553,6 +2585,7 @@ export function App() {
                 matrix={matrix}
                 matrixValues={matrixWeightA}
                 operationTrace={operationTrace}
+                operationTraceA={traceA}
                 operationTraceB={operationTraceB}
                 operationLoading={operationLoading}
                 operationError={operationError}

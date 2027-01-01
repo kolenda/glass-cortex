@@ -1320,6 +1320,7 @@ async function handleWorkerMessage(msg: WorkerIn): Promise<void> {
         cursor: req.cursor,
         layer: req.layer,
         stage: req.stage,
+        consumerOf: req.consumerOf,
         control: {
           aborted: () => gen !== analysisGen || heavyRequestStale(req),
           tick: () => new Promise((resolve) => setTimeout(resolve, 0)),

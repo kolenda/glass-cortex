@@ -33,7 +33,6 @@ export function TimelineTransport({ snapshot, dispatch, expanded, onExpandedChan
   }, [dispatch]);
 
   useEffect(() => {
-    if (!scrubbing.current) return;
     const onUp = () => endScrub();
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
@@ -118,6 +117,8 @@ export function TimelineTransport({ snapshot, dispatch, expanded, onExpandedChan
           onChange={(e) => onScrubInput(Number(e.target.value))}
           onPointerUp={endScrub}
           onPointerCancel={endScrub}
+          onKeyUp={endScrub}
+          onBlur={endScrub}
         />
       </label>
 

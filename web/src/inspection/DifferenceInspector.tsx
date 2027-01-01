@@ -69,7 +69,7 @@ export function DifferenceInspector(props: Props) {
         </label>
         <label className="gc-diff-index">
           i
-          <input aria-label="Input index i" data-testid="diff-col" value={props.col} onChange={(e) => props.onCol(e.target.value)} />
+          <input aria-label="Input index i" data-testid="diff-col" disabled={!['activation', 'signFlip', 'contribution'].includes(props.metric)} value={props.col} onChange={(e) => props.onCol(e.target.value)} />
         </label>
         <button type="button" onClick={props.onRefresh}>Update</button>
         <button type="button" data-testid="diff-cancel" onClick={props.onCancel}>Cancel</button>

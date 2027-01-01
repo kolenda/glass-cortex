@@ -371,7 +371,7 @@ export function TensorField({
     const col = new Float32Array(linkPairs.length * 4 * 3);
     let o = 0;
     for (const [r, c] of linkPairs) {
-      const x = mixSide(inputValues, inputB, overlay === "temporal" ? (mode === "B" ? "B" : "A") : mode, c);
+      const x = mixSide(inputValues, inputB, overlay === "temporal" ? (mode === "B" ? "B" : "A") : mode === "diff" ? "A" : mode, c);
       const w = values[r * cols + c];
       let contrib = x != null && Number.isFinite(w) ? linearTerm(x, w) : 0;
       if (overlay === "temporal") {
@@ -410,7 +410,7 @@ export function TensorField({
 
   const selectedC = useMemo(() => {
     if (pickedRow == null || pickedCol == null) return null;
-    const x = mixSide(inputValues, inputB, overlay === "temporal" ? (mode === "B" ? "B" : "A") : mode, pickedCol);
+    const x = mixSide(inputValues, inputB, overlay === "temporal" ? (mode === "B" ? "B" : "A") : mode === "diff" ? "A" : mode, pickedCol);
     const w = values[pickedRow * cols + pickedCol];
     if (x == null || !Number.isFinite(w)) return null;
     if (overlay === "temporal") {

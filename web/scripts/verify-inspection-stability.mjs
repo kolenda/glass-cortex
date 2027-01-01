@@ -4,7 +4,7 @@ const base=process.env.GC_URL??"http://127.0.0.1:5173";
 const browser=await chromium.launch();const page=await browser.newPage({viewport:{width:1366,height:768}});page.setDefaultTimeout(45000);
 await page.addInitScript(()=>{const post=Worker.prototype.postMessage;window.__ops=[];Worker.prototype.postMessage=function(m,...a){if(m.type==="inspectOperation")window.__ops.push({outputIndex:m.outputIndex,stage:m.stage});return post.call(this,m,...a)};const descriptor=Object.getOwnPropertyDescriptor(Worker.prototype,"onmessage");Object.defineProperty(Worker.prototype,"onmessage",{...descriptor,set(handler){descriptor.set.call(this,event=>{if(window.__delayOps && event.data?.type==="inspectOperation")setTimeout(()=>handler.call(this,event),700);else handler.call(this,event)})}})});
 const idle=n=>page.waitForFunction(n=>window.__gcNav?.level===n&&!window.__gcNav.pending&&!window.__gcNav.transition,n);
-const aim=async id=>{let p=await page.evaluate(id=>window.__gcNav.subjects.find(x=>x.id===id),id);assert.ok(p,id);return [p.sx,p.sy]};
+const aim=async id=>{await page.locator('.scene-stage[data-presentation-covered="false"]').waitFor();let p=await page.evaluate(id=>window.__gcNav.subjects.find(x=>x.id===id),id);assert.ok(p,id);return [p.sx,p.sy]};
 try{
  await page.goto(`${base}/?gcProbe`);await page.waitForFunction(()=>window.__gcLast?.ok && window.__gcInspection?.getSnapshot().displayed?.B?.snapshot);await idle(1);
  const a=page.getByRole('listbox',{name:'Tokens A'}),b=page.getByRole('listbox',{name:'Tokens B'});const aCount=await a.getByRole('option').count(),bCount=await b.getByRole('option').count();assert.ok(aCount>6&&bCount>6);

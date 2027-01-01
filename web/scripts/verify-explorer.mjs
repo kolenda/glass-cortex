@@ -479,6 +479,8 @@ async function runFlow(page, shotDir, label) {
   }
   await page.click("text=← Back");
   await page.locator("select[aria-label='Difference metric']").selectOption("contribution");
+  await page.locator('input[aria-label="Output index j"]').fill("28");
+  await page.locator('input[aria-label="Input index i"]').fill("3");
   await page.getByRole("button", { name: "Update" }).click();
   await page.waitForFunction(() => [...document.querySelectorAll("[data-testid='diff-hit']")].some((el) => (el.textContent ?? "").includes("Wo[28,3]")), undefined, { timeout: 120_000 });
   await page.evaluate(() => {

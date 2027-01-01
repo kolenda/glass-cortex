@@ -160,6 +160,9 @@ type ExplorerOverlay = {
 
 type Props = {
   sourceCurrent?: () => boolean;
+  presentationKey?: string;
+  onPresented?: (key: string) => void;
+  onPresentationError?: (message: string) => void;
   sideA: RunResult | null;
   sideB: RunResult | null;
   dataSide: DataSide;
@@ -659,6 +662,32 @@ function ToneMappingSync() {
   return null;
 }
 
+function PresentationDraw({ presentationKey, onPresented, onPresentationError, sourceCurrent }: Pick<Props, "presentationKey" | "onPresented" | "onPresentationError" | "sourceCurrent">) {
+  const { gl } = useThree();
+  const last = useRef<string | null>(null);
+  useEffect(() => {
+    const lost = (event: Event) => { event.preventDefault(); last.current = null; onPresentationError?.("WebGL context lost"); };
+    const restored = () => { last.current = null; };
+    gl.domElement.addEventListener("webglcontextlost", lost);
+    gl.domElement.addEventListener("webglcontextrestored", restored);
+    return () => { gl.domElement.removeEventListener("webglcontextlost", lost); gl.domElement.removeEventListener("webglcontextrestored", restored); };
+  }, [gl, onPresentationError]);
+  useFrame(({ scene, camera }) => {
+    if (gl.getContext().isContextLost()) return;
+    try {
+      gl.render(scene, camera);
+      if (presentationKey && last.current !== presentationKey && (sourceCurrent?.() ?? true)) {
+        last.current = presentationKey;
+        onPresented?.(presentationKey);
+      }
+    } catch (error) {
+      last.current = null;
+      onPresentationError?.(String(error));
+    }
+  }, 100);
+  return null;
+}
+
 export function GlassScene(props: Props & { cameraResetToken: number }) {
   const vocab3d = !!(props.vocabulary?.active && props.vocabulary.surface === "3d");
   const embed3d = !!(!vocab3d && props.embedding?.active);
@@ -716,6 +745,7 @@ export function GlassScene(props: Props & { cameraResetToken: number }) {
       <ToneMappingSync />
       <RenderStatsCollector />
       <SceneContent {...props} />
+      <PresentationDraw presentationKey={props.presentationKey} onPresented={props.onPresented} onPresentationError={props.onPresentationError} sourceCurrent={props.sourceCurrent} />
     </Canvas>
   );
 }

@@ -326,6 +326,7 @@ export type AnalyzeDifferencesRequest = {
   sourceB?: SourceRef;
   layer?: number;
   stage?: number;
+  consumerOf?: { layer: number; stage: number };
   metrics: ("signFlip" | "contribution" | "activation" | "attention" | "score" | "logit" | "probability")[];
   filters?: { minAbs?: number; row?: number; col?: number; signOnly?: boolean; relative?: boolean };
   limit?: number;

@@ -595,3 +595,14 @@ test("draw acknowledgement cannot present an obsolete pair", () => {
   assert.equal(acknowledgeDraw(state, 7).presented, ready);
   assert.equal(state.presented, presented);
 });
+
+test("held presentation uses visible k and latest request", async () => {
+  const { presentationState } = await import('./presentationState.ts');
+  const frame = { target:{k:8}, lag:{displayedK:5, requestedK:8, delayed:true, label:'old'} };
+  const state = presentationState({requested:{k:9}, displayed:frame, pending:true, error:null, computeBlocked:true}, frame);
+  assert.equal(state.displayed.lag.displayedK, 5);
+  assert.equal(state.displayed.lag.requestedK, 9);
+  assert.equal(state.displayed.lag.label, null);
+  const ready = {...frame, target:{k:9}, lag:{displayedK:9, requestedK:9, delayed:false, label:null}};
+  assert.equal(presentationState(state,ready).displayed.lag.displayedK, 9);
+});

@@ -1,4 +1,4 @@
-import { fmt, type OutputData, type OutputSide, type OutputView } from "./output";
+import { fmt, formatSignedTotal, type OutputData, type OutputSide, type OutputView } from "./output";
 import { embedFlatIndex } from "./embedding";
 import "./output.css";
 
@@ -54,7 +54,7 @@ export function OutputInspector({data:d,id,token,dim,view,row,scales,select,pick
     {!d.x&&<p>Capture or weights unavailable · N/A</p>}
     {view!=="dot"&&<button onClick={()=>open("dot")}>Dot product · 64 terms</button>}
     {!rms&&d.sorted&&<div className="gc-extremes">
-      {[1,-1].map(sign=><div key={sign}><span>{sign>0?"+":"−"} {fmt(sign>0?d.positive:d.negative,4)}</span>
+      {[1,-1].map(sign=><div key={sign}><span>{formatSignedTotal(sign>0?d.positive:d.negative)}</span>
         {(sign>0?d.sorted!:d.sorted!.slice().reverse()).filter(t=>t.v*sign>0).slice(0,3).map(t=>
           <button key={t.j} title={String(t.v)} aria-pressed={dim===t.j} onClick={()=>pick(t.j)}>j{t.j} {fmt(t.v,3)}</button>)}</div>)}
       <small>Signed totals · FP64 analysis · strongest j</small></div>}

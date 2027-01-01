@@ -58,3 +58,7 @@ export function outputData(a: OutputSide|null,b: OutputSide|null,side: EmbedSide
 }
 export type OutputData = ReturnType<typeof outputData>;
 export const fmt = (v?:number, digits=5) => v == null ? "N/A" : v !== 0 && Math.abs(v)<0.0001 ? v.toExponential(2) : String(+v.toFixed(digits));
+
+export function formatSignedTotal(value?: number): string {
+  return value != null && value > 0 ? `+ ${fmt(value, 4)}` : fmt(value, 4);
+}

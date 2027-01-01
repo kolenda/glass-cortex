@@ -5,7 +5,7 @@ import { fakeSnap } from "../inspection/snapshotFixture.mjs";
 import { rankingFromSnapshot } from "./ranking.ts";
 
 const bundle=await build({entryPoints:["src/io/output.ts"],bundle:true,format:"esm",write:false});
-const {outputSide,outputData,traceOperator}=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+const {outputSide,outputData,traceOperator,formatSignedTotal}=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 test("operator is part of the address at the same captured vocabulary index",()=>{
   assert.equal(traceOperator("output/final_rms",18),"finalRms");
   assert.equal(traceOperator("output/projection",19),"projection");
@@ -43,4 +43,11 @@ test("missing and mismatched operands never produce a zero delta",()=>{
   assert.equal(outputData(a,a,"diff",true).z,0);
   assert.ok(outputData(a,null,"A",false).negative<0);
   assert.ok(outputData(a,null,"A",false).positive>0);
+});
+
+test("signed totals distinguish positive, negative, zero and unavailable",()=>{
+  assert.equal(formatSignedTotal(1.23456), "+ 1.2346");
+  assert.equal(formatSignedTotal(-1.23456), "-1.2346");
+  assert.equal(formatSignedTotal(0), "0");
+  assert.equal(formatSignedTotal(undefined), "N/A");
 });

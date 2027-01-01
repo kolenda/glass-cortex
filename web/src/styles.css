@@ -1521,3 +1521,9 @@ label.chk {
 .focus-mode .gc-presentation-harness .gc-prompt-bar {
   display: none;
 }
+
+/* Hide data during the transition between DOM and Canvas commits. */
+[data-presentation-covered="true"] > * { visibility: hidden; }
+[data-presentation-covered="true"]::after { content: "Updating…"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #a7bfd1; }
+.gc-explorer-inspector-col[data-presentation-covered="true"] { position: relative; }
+[data-presentation-covered="true"][data-presentation-error]::after { content: attr(data-presentation-error); }

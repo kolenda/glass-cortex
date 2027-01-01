@@ -13,7 +13,7 @@ import { VisualizationLegend } from "./VisualizationLegend";
 import { OperationInspector } from "./OperationInspector";
 import type { OperationTrace } from "./operationTrace";
 import { activationSlice } from "./tensorResolver";
-import { LINEAR_INPUT_STAGE, termPathFacts, weightFacts } from "./selectionAddress";
+import { LINEAR_INPUT_STAGE, weightFacts } from "./selectionAddress";
 import { formatInspectScalar } from "./inspectFormat";
 import { componentActivationAt } from "./liveMeasures";
 import { GC_STAGE_BLOCK_OUTPUT } from "./stages";
@@ -45,6 +45,7 @@ type Props = {
   activationMatrixCols?: number | null;
   onPickActivationMatrix?: (flat: number) => void;
   operationTrace?: OperationTrace | null;
+  operationTraceA?: OperationTrace | null;
   operationTraceB?: OperationTrace | null;
   operationLoading?: boolean;
   operationError?: string | null;
@@ -80,6 +81,7 @@ export function ComponentInspector({
   activationMatrixCols,
   onPickActivationMatrix,
   operationTrace,
+  operationTraceA,
   operationTraceB,
   operationLoading,
   operationError,
@@ -269,6 +271,7 @@ export function ComponentInspector({
       {operationTrace && traceTermIndex != null && layer !== undefined && stage !== undefined ? (
         <TermPathReadout
           trace={operationTrace}
+          traceA={operationTraceA}
           traceB={operationTraceB}
           termIndex={traceTermIndex}
           snap={snap}
@@ -299,7 +302,7 @@ export function ComponentInspector({
   );
 }
 
-function Field({ id, value }: { id: string; value: number }) {
+function Field({ id, value }: { id: string; value: number | null | undefined }) {
   return <InspectionValueField id={id} value={value} />;
 }
 
@@ -343,9 +346,14 @@ function MatrixPickReadout({
   });
   if ("error" in facts) {
     return (
-      <p className="gc-inspector-meta" data-testid="matrix-cell" data-error={facts.error}>
-        {facts.error}
-      </p>
+      <div className="gc-inspector-meta" data-testid="matrix-cell" data-error={facts.error}>
+        {facts.error} · N/A
+        {onExplainIndex && Number.isInteger(flat) && flat >= 0 && flat < rows * cols && (
+          <button type="button" className="linkish" data-testid="explain-value" onClick={() => onExplainIndex(row, col)}>
+            Explain value
+          </button>
+        )}
+      </div>
     );
   }
   return (
@@ -377,6 +385,7 @@ function MatrixPickReadout({
 
 export function PinnedValueTable(props: {
   trace: OperationTrace;
+  traceA?: OperationTrace | null;
   traceB?: OperationTrace | null;
   termIndex: number;
   snap: PositionSnapshot | null;
@@ -394,6 +403,7 @@ export function PinnedValueTable(props: {
 
 function TermPathReadout({
   trace,
+  traceA,
   traceB,
   termIndex,
   snap,
@@ -402,6 +412,7 @@ function TermPathReadout({
   stage,
 }: {
   trace: OperationTrace;
+  traceA?: OperationTrace | null;
   traceB?: OperationTrace | null;
   termIndex: number;
   snap: PositionSnapshot | null;
@@ -415,25 +426,18 @@ function TermPathReadout({
   const yA = snap ? activationSlice(snap, layer, stage) : null;
   const yB = snapOther ? activationSlice(snapOther, layer, stage) : null;
   const outputIndex = trace.resultRef.index ?? -1;
-  const facts = termPathFacts({
-    inputIndex: termIndex,
-    outputIndex,
-    xA: xA?.[termIndex],
-    xB: xB?.[termIndex],
-    weight: trace.series?.w?.[termIndex],
-    product: trace.terms?.[termIndex],
-    productB: traceB?.terms?.[termIndex],
-    runningSum: trace.prefixes?.[termIndex + 1],
-    outputA: outputIndex >= 0 ? yA?.[outputIndex] : undefined,
-    outputB: outputIndex >= 0 ? yB?.[outputIndex] : undefined,
-  });
-  if ("error" in facts) {
-    return (
-      <p className="gc-inspector-meta" data-testid="term-path" data-error={facts.error}>
-        {facts.error}
-      </p>
-    );
-  }
+  const a = traceA?.terms?.[termIndex];
+  const b = traceB?.terms?.[termIndex];
+  const delta = (a: number | undefined, b: number | undefined) => a != null && b != null ? b - a : undefined;
+  const facts = {
+    inputIndex: termIndex, outputIndex,
+    xA: traceA ? xA?.[termIndex] : undefined,
+    xB: traceB ? xB?.[termIndex] : undefined,
+    weight: trace.series?.w?.[termIndex], productA: a, productB: b,
+    productDelta: delta(a, b), runningSum: trace.prefixes?.[termIndex + 1],
+    outputA: traceA && outputIndex >= 0 ? yA?.[outputIndex] : undefined,
+    outputB: traceB && outputIndex >= 0 ? yB?.[outputIndex] : undefined,
+  };
   return (
     <div className="gc-inspector-meta" data-testid="term-path">
       <div>
@@ -453,7 +457,7 @@ function TermPathReadout({
             <td>x[{facts.inputIndex}]</td>
             <td><Field id="path-x-a" value={facts.xA} /></td>
             <td><Field id="path-x-b" value={facts.xB} /></td>
-            <td><Field id="path-x-delta" value={facts.xB - facts.xA} /></td>
+            <td><Field id="path-x-delta" value={delta(facts.xA, facts.xB)} /></td>
           </tr>
           <tr>
             <td>W</td>
@@ -473,7 +477,7 @@ function TermPathReadout({
             <td>y[{facts.outputIndex}]</td>
             <td><Field id="path-y-a" value={facts.outputA} /></td>
             <td><Field id="path-y-b" value={facts.outputB} /></td>
-            <td><Field id="path-y-delta" value={facts.outputB - facts.outputA} /></td>
+            <td><Field id="path-y-delta" value={delta(facts.outputA, facts.outputB)} /></td>
           </tr>
         </tbody>
       </table>

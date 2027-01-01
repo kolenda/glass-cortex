@@ -123,11 +123,9 @@ type Filters = { minAbs?: number; row?: number; col?: number; signOnly?: boolean
 function keep(hit: DiffHit, filters: Filters): boolean {
   if (filters.signOnly && !hit.signFlip) return false;
   if (filters.minAbs != null && Math.abs(hit.delta) < filters.minAbs) return false;
-  if (filters.row != null && hit.target.outputIndex !== filters.row && hit.address.indexOf(`j=${filters.row}`) < 0) {
-    if (hit.target.outputIndex !== filters.row) return false;
-  }
-  const input = hit.metric === "signFlip" || hit.metric === "activation" ? hit.target.outputIndex : hit.target.termIndex;
-  if (filters.col != null && input !== filters.col) return false;
+  if (filters.row != null && (hit.target.outputIndex ?? hit.target.t) !== filters.row) return false;
+  if (filters.col != null && hit.metric === "contribution" && hit.target.termIndex !== filters.col) return false;
+  if (filters.col != null && hit.metric !== "contribution" && (hit.target.outputIndex ?? hit.target.t) !== filters.col) return false;
   return true;
 }
 
@@ -300,6 +298,7 @@ export async function analyzeDifferences(args: {
   cursor?: number;
   layer?: number;
   stage?: number;
+  consumerOf?: { layer: number; stage: number };
   control?: { aborted?: () => boolean; tick?: () => Promise<void> };
 }): Promise<DiffReport> {
   const limit = args.limit ?? 50;
@@ -322,6 +321,19 @@ export async function analyzeDifferences(args: {
   let compared = 0;
   let skipped = 0;
   const want = new Set(args.metrics);
+  // Non-contribution groups are small enough to collect before ranking; their
+  // scale must use the whole group, not only the already truncated top hits.
+  const relativeCandidates: DiffHit[] = [];
+  const offer = (hit: DiffHit) => {
+    if (!Number.isFinite(hit.a) || !Number.isFinite(hit.b)) { skipped++; return; }
+    if (filters.relative) {
+      const g = rms.get(hit.groupKey) ?? { sum: 0, n: 0 };
+      g.sum += hit.a * hit.a + hit.b * hit.b;
+      g.n++;
+      rms.set(hit.groupKey, g);
+      if (keep(hit, filters)) relativeCandidates.push(hit);
+    } else if (keep(hit, filters)) pushTop(hits, hit, keepN);
+  };
 
   if (want.has("signFlip") || want.has("activation")) {
     for (const d of args.snapA.descriptors) {
@@ -363,9 +375,8 @@ export async function analyzeDifferences(args: {
                 outputIndex: t,
               },
             };
-            if (!keep(hit, filters)) continue;
             if (want.has("signFlip") && hit.metric !== "signFlip") continue;
-            pushTop(hits, hit, keepN);
+            offer(hit);
           }
         }
         skipped += d.rows * Math.abs(wA - wB);
@@ -408,9 +419,8 @@ export async function analyzeDifferences(args: {
             outputIndex: i,
           },
         };
-        if (!keep(hit, filters)) continue;
         if (want.has("signFlip") && hit.metric !== "signFlip") continue;
-        pushTop(hits, hit, keepN);
+        offer(hit);
       }
     }
   }
@@ -422,25 +432,26 @@ export async function analyzeDifferences(args: {
       for (const layer of spec.layers) {
         if (args.layer != null && layer !== args.layer && !(args.layer < 0 && layer < 0)) continue;
         if (args.stage != null && spec.stage !== args.stage) continue;
+        if (args.consumerOf && (layer !== args.consumerOf.layer || spec.inStage !== args.consumerOf.stage)) continue;
         const xA = activationOf(args.snapA, layer, spec.inStage);
         const xB = activationOf(args.snapB, layer, spec.inStage);
         if (!xA || !xB) {
-          skipped += spec.rows * spec.cols;
+          if (pass === "rank") skipped += spec.rows * spec.cols;
           continue;
         }
         for (let j = 0; j < spec.rows; j++) {
           if (await beat()) return { compared, skipped, linearPairs: linearPairCount(), hits: [], cancelled: true };
-          if (!filters.relative && filters.row != null && j !== filters.row) continue;
+          if (pass === "rank" && filters.row != null && j !== filters.row) continue;
           const w = args.readWeight(spec.weightId, Math.max(0, layer), j, j + 1, 0, spec.cols);
           if ("error" in w) {
-            skipped += spec.cols;
+            if (pass === "rank") skipped += spec.cols;
             continue;
           }
           for (let i = 0; i < spec.cols; i++) {
             const xa = xA[i];
             const xb = xB[i];
             if (!Number.isFinite(xa) || !Number.isFinite(xb) || !Number.isFinite(w[i])) {
-              skipped++;
+              if (pass === "rank") skipped++;
               continue;
             }
             if (pass === "rank") compared++;
@@ -493,7 +504,7 @@ export async function analyzeDifferences(args: {
     }
   }
 
-  if (want.has("attention")) {
+  if (want.has("attention") && (args.stage == null || args.stage === 8)) {
     for (let L = 0; L < 5; L++) {
       if (args.layer != null && L !== args.layer) continue;
       const a = activationOf(args.snapA, L, 8);
@@ -502,6 +513,7 @@ export async function analyzeDifferences(args: {
       const wA = args.snapA.descriptors.find((x) => x.layer === L && x.stage === 8)?.cols ?? Math.floor(a.length / 8);
       const wB = args.snapB.descriptors.find((x) => x.layer === L && x.stage === 8)?.cols ?? Math.floor(b.length / 8);
       const tMax = Math.min(wA, wB);
+      skipped += 8 * Math.abs(wA - wB);
       for (let h = 0; h < 8; h++) {
         for (let t = 0; t < tMax; t++) {
           const iA = h * wA + t;
@@ -522,13 +534,13 @@ export async function analyzeDifferences(args: {
             signFlip: isSignFlip(a[iA], b[iB]),
             target: { ownerId: `block/${L}/8`, layer: L, stage: 8, baseLod: 3, head: h, t, flat: iA },
           };
-          if (keep(hit, filters)) pushTop(hits, hit, keepN);
+          offer(hit);
         }
       }
     }
   }
 
-  if (want.has("score")) {
+  if (want.has("score") && (args.stage == null || args.stage === 7)) {
     for (let L = 0; L < 5; L++) {
       if (args.layer != null && L !== args.layer) continue;
       const a = activationOf(args.snapA, L, 7);
@@ -537,6 +549,7 @@ export async function analyzeDifferences(args: {
       const wA = args.snapA.descriptors.find((x) => x.layer === L && x.stage === 7)?.cols ?? Math.floor(a.length / 8);
       const wB = args.snapB.descriptors.find((x) => x.layer === L && x.stage === 7)?.cols ?? Math.floor(b.length / 8);
       const tMax = Math.min(wA, wB);
+      skipped += 8 * Math.abs(wA - wB);
       for (let h = 0; h < 8; h++) {
         for (let t = 0; t < tMax; t++) {
           const iA = h * wA + t;
@@ -554,13 +567,13 @@ export async function analyzeDifferences(args: {
             signFlip: isSignFlip(a[iA], b[iB]),
             target: { ownerId: `block/${L}/7`, layer: L, stage: 7, baseLod: 3, head: h, t, flat: iA },
           };
-          if (keep(hit, filters)) pushTop(hits, hit, keepN);
+          offer(hit);
         }
       }
     }
   }
 
-  if (want.has("probability") || want.has("logit")) {
+  if ((want.has("probability") || want.has("logit")) && (args.layer == null || args.layer === -1) && (args.stage == null || args.stage === 19)) {
     const a = activationOf(args.snapA, -1, 19);
     const b = activationOf(args.snapB, -1, 19);
     if (a && b) {
@@ -580,7 +593,7 @@ export async function analyzeDifferences(args: {
             signFlip: isSignFlip(a[i], b[i]),
             target: { ownerId: "output/logits", layer: -1, stage: 19, baseLod: 3, outputIndex: i, flat: i },
           };
-          if (keep(hit, filters)) pushTop(hits, hit, keepN);
+          offer(hit);
         }
       }
       if (want.has("probability")) {
@@ -599,19 +612,20 @@ export async function analyzeDifferences(args: {
             signFlip: false,
             target: { ownerId: "output/softmax", layer: -1, stage: 19, baseLod: 3, outputIndex: i, flat: i },
           };
-          if (keep(hit, filters)) pushTop(hits, hit, keepN);
+          offer(hit);
         }
       }
     }
   }
 
   if (filters.relative) {
-    for (const hit of hits) {
+    for (const hit of relativeCandidates) {
       const g = rms.get(hit.groupKey);
       if (!g || g.n === 0) continue;
       const den = Math.max(1e-8, Math.sqrt(g.sum / (2 * g.n)));
       hit.score = Math.abs(hit.delta) / den;
       hit.scale = den;
+      pushTop(hits, hit, keepN, true);
     }
     hits.sort((p, q) => (q.score ?? 0) - (p.score ?? 0) || p.address.localeCompare(q.address));
   }

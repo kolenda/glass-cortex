@@ -404,3 +404,50 @@ test("describeHit distinguishes activation, score, logit and contribution", () =
 });
 
 
+
+const desc=(stage, offset)=>({stage,layer:2,head:-1,offsetFloats:offset,rows:64,cols:1});
+const a={values:new Float32Array(128).fill(1),descriptors:[desc(1,0),desc(9,64)]};
+const b={...a,values:new Float32Array(128).fill(2)};
+const readWeight=(_id,_layer,_r0,_r1,c0,c1)=>new Float32Array(c1-c0).fill(1);
+test("consumer filter selects only operators of the source layer",async()=>{
+ for(const [stage,expected] of [[9,[10]],[1,[2,3,4]]]){
+  const r=await analyzeDifferences({snapA:a,snapB:b,readWeight,metrics:["contribution"],consumerOf:{layer:2,stage},filters:{col:1},limit:500});
+  assert.deepEqual([...new Set(r.hits.map(h=>h.target.stage))].sort((a,b)=>a-b),expected);
+  assert.ok(r.hits.every(h=>h.target.layer===2&&h.target.termIndex===1));
+ }
+});
+test("relative ranking uses complete group and exact row",async()=>{
+ const x={values:new Float32Array([0,100,0,0]),descriptors:[{stage:1,layer:2,head:-1,offsetFloats:0,rows:2,cols:1},{stage:9,layer:2,head:-1,offsetFloats:2,rows:2,cols:1}]};
+ const y={...x,values:new Float32Array([10,100,2,0])};
+ const r=await analyzeDifferences({snapA:x,snapB:y,readWeight,metrics:["activation"],filters:{relative:true},limit:1});
+ assert.equal(r.hits[0].address,"L2/s9[0]");
+ const c=await analyzeDifferences({snapA:a,snapB:b,readWeight,metrics:["contribution"],layer:2,stage:10,filters:{relative:true,row:1,col:3}});
+ assert.deepEqual(c.hits.map(h=>h.address),["L2/s10/j=1/i=3"]);
+});
+
+test("activation and sign flip filter the exact vector index including zero", async () => {
+  const a = snap(new Float32Array([1, 2, 3, 4]), 9, 2);
+  const b = snap(new Float32Array([-1, -2, -3, -4]), 9, 2);
+  for (const metric of ["activation", "signFlip"]) for (const index of [0, 3]) {
+    const report = await analyzeDifferences({snapA:a, snapB:b, readWeight:()=>null, metrics:[metric], layer:2, stage:9, filters:{col:index, relative:true}});
+    assert.deepEqual(report.hits.map(hit => hit.target.outputIndex), [index]);
+  }
+});
+
+test("logit and probability filter exact output index", async () => {
+ const a=snap(new Float32Array([1,2,3]),19,-1), b=snap(new Float32Array([3,1,2]),19,-1);
+ for(const metric of ['logit','probability']) {
+  const r=await analyzeDifferences({snapA:a,snapB:b,readWeight:()=>new Float32Array(),metrics:[metric],filters:{col:1}});
+  assert.ok(r.hits.length); assert.ok(r.hits.every(h=>h.target.outputIndex===1));
+ }
+});
+
+test("attention and score filter token index without narrowing RMS group", async () => {
+ for (const [metric,stage] of [['attention',8],['score',7]]) {
+  const a={values:new Float32Array(24).fill(1), descriptors:[{stage,layer:0,head:-1,offsetFloats:0,rows:8,cols:3}]};
+  const b={...a,values:new Float32Array(24).fill(2)};
+  const r=await analyzeDifferences({snapA:a,snapB:b,readWeight:()=>new Float32Array(),metrics:[metric],filters:{row:1,relative:true}});
+  assert.ok(r.hits.length); assert.ok(r.hits.every(h=>h.target.t===1));
+  assert.ok(r.hits.every(h=>Math.abs(h.scale-Math.sqrt(2.5))<1e-6));
+ }
+});
